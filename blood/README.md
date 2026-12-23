@@ -4,7 +4,7 @@ The analyzer is a native Linux program written in Blood. The [release archive](h
 
 ## Build and test
 
-Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and run these commands from the repository root.
+Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 16 or later and LLD. Run these commands from the repository root.
 
 ```sh
 bash blood/build.sh
@@ -14,7 +14,7 @@ blood/bin/theme-report runtime
 bash scripts/check.sh
 ```
 
-`build.sh` fetches the locked Blood packages, checks and lints the analyzer, runs the tests in debug and release modes and builds `blood/bin/theme-report`. Set `BLOOD_OFFLINE=1` to use previously fetched packages. The two dependencies are Blood's `toml` and `image` packages. Their source commit and content hashes are recorded in `package.lock`.
+`build.sh` fetches the locked Blood packages, checks and lints the analyzer, runs the tests in debug and release modes and builds `blood/bin/theme-report`. The build sets `BLOOD_CPU=generic` so the executable can also run on processors without AVX2. Set `BLOOD_OFFLINE=1` to use previously fetched packages. The two dependencies are Blood's `toml` and `image` packages. Their source commit and content hashes are recorded in `package.lock`.
 
 The full checks also exercise the installer, report schema, image formats, EXIF orientation, decoder limits and cleanup. The [installation guide](../docs/installation.md) lists test dependencies. To include the Omarchy 4.6 compatibility tests, set `OMARCHY_46_TEST_ROOT` to the corresponding Omarchy source tree.
 

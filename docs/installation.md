@@ -2,7 +2,7 @@
 
 ## Requirements
 
-The Linux x86_64 release contains a native executable built with Blood. It uses the system's glibc and Linux process APIs. You can install and run it without a compiler, a language runtime or root access. Ordinary PNG, JPEG and static WebP wallpapers decode in a resource-limited child process. A small sRGB profile is embedded in the executable.
+The Linux x86_64 release contains a native executable built with Blood. It uses glibc 2.36 or later and Linux process APIs. You can install and run it without a compiler, a language runtime or root access. Ordinary PNG, JPEG and static WebP wallpapers decode in a resource-limited child process. A small sRGB profile is embedded in the executable.
 
 Some inputs need system tools:
 
@@ -33,7 +33,7 @@ Before installing anything, it checks that the binary runs on this machine.
 
 ## Verification and source builds
 
-GitHub Actions builds each release archive twice from the tagged commit in separate folders, compares the resulting bytes and runs the exact archive before publication. `BUILDINFO.txt` records the commit, Blood version and executable digest.
+GitHub Actions builds each release archive twice from the tagged commit in separate folders, compares the resulting bytes and runs the exact archive before publication. `BUILDINFO.txt` records the commit, compiler versions, CPU target and executable digest.
 
 Before unpacking a downloaded archive, check its SHA-256 and provenance using the digest and source commit from the matching version and architecture in the trusted plugin checkout's `scripts/install.sh`. For example, from the checkout, with the archive in your Downloads folder, run the following commands.
 
@@ -50,7 +50,7 @@ gh attestation verify "$archive" -R OldJobobo/theme-report \
 
 **Publishing updates.** The release workflow only creates new releases. After publishing, verify the archive and attestation against the expected tagged source commit and workflow. Then add the verified SHA-256 and source commit to the installer's version table in a separate plugin commit. This keeps the archive from having to contain its own digest. Never move a published tag or replace release assets. A checksum included with the download can detect corruption but cannot protect against asset replacement.
 
-**Building from source.** Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and use a source checkout with its checked-in `blood/package.lock`.
+**Building from source.** Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 16 or later and LLD. Use a source checkout with its checked-in `blood/package.lock`.
 
 ```sh
 bash blood/build.sh
@@ -60,7 +60,7 @@ bash scripts/check.sh
 
 The build checks, lints and tests the analyzer in debug and release modes before compiling it. The full test suite also needs Python 3.11 or later with Pillow and jsonschema, ShellCheck, FFmpeg and ImageMagick. It runs QML lint and panel tests when the Omarchy and Quickshell tools are available. Set `OMARCHY_46_TEST_ROOT` to a matching Omarchy installation for additional tests of the 4.6 palette loader. Tests work in isolated directories.
 
-To rebuild an archive, check out the commit recorded in `BUILDINFO.txt` on Ubuntu 24.04, install the recorded Blood toolchain and run `bash scripts/package.sh`. See [the analyzer guide](https://github.com/OldJobobo/theme-report/blob/main/blood/README.md) for details.
+To rebuild an archive, check out the commit recorded in `BUILDINFO.txt` on Ubuntu 24.04, install the recorded Blood and Clang versions and run `bash scripts/package.sh`. See [the analyzer guide](https://github.com/OldJobobo/theme-report/blob/main/blood/README.md) for details.
 
 ## Installed files
 

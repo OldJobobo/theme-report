@@ -5,6 +5,11 @@ cd -- "$root"
 export PYTHONDONTWRITEBYTECODE=1
 python3 blood/tools/embed.py --check
 bash blood/build.sh
+if command -v qemu-x86_64 >/dev/null; then
+  qemu-x86_64 -cpu Nehalem blood/bin/theme-report version
+  qemu-x86_64 -cpu Nehalem blood/bin/theme-report decode-image fixtures/themes/minimal/backgrounds/night.png \
+    | python3 -c 'import json, sys; assert len(json.load(sys.stdin)["samples"]) == 64'
+fi
 python3 tests/analyzer.py
 if [[ -n "${OMARCHY_46_TEST_ROOT:-}" ]]; then
   python3 blood/tools/test_runtime.py --runtime "$OMARCHY_46_TEST_ROOT"

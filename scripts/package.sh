@@ -52,6 +52,8 @@ if [[ -n $(git status --porcelain --untracked-files=no 2>/dev/null) ]]; then com
   printf 'Source: https://github.com/OldJobobo/theme-report\nCommit: %s\n' "$commit"
   printf 'Built with: bash scripts/package.sh\n'
   blood --version
+  printf 'CPU target: generic\n'
+  "${BLOOD_CC:-clang}" --version | sed -n '1p'
   (cd "$bundle" && sha256sum bin/theme-report licenses/blood/package.lock)
 } > "$bundle/BUILDINFO.txt"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u+rwX,go+rX,go-w -cf - -C "$work" "$name" \

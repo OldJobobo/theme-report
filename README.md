@@ -64,7 +64,7 @@ You can add options to the second command:
 | --- | --- |
 | `--with-hook` | Re-check your theme in the background after every theme switch |
 | `--with-skill` | Install the `theme-report` skill for your coding agents |
-| `--build` | Compile the analyzer from a source checkout with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) |
+| `--build` | Compile the analyzer from a source checkout with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and Clang 16+ |
 | `--dry-run` | Show what would be installed without changing anything |
 
 **Updating.** Run `omarchy plugin update oldjobobo.theme-report`, then run the install command again so the analyzer matches the new widget.
@@ -117,7 +117,7 @@ Theme Report copies a few pieces of Omarchy's behavior: how `colors.toml` loads,
 
 ## Requirements
 
-Theme Report uses Omarchy 4 with its Quickshell bar. The prebuilt analyzer targets x86_64 Linux. Other architectures are untested. The analyzer recognizes the palette changes in Omarchy `4.6.0.r9538`. See [supported runtimes](docs/supported-runtime.md) for the checks it runs against your installation.
+Theme Report uses Omarchy 4 with its Quickshell bar. The prebuilt analyzer targets x86_64 Linux with glibc 2.36 or later. Other architectures are untested. The analyzer recognizes the palette changes in Omarchy `4.6.0.r9538`. See [supported runtimes](docs/supported-runtime.md) for the checks it runs against your installation.
 
 ## More
 

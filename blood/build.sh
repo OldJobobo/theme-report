@@ -2,6 +2,8 @@
 # The native analyzer and both locked dependencies are compiled by Blood.
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
+# Release binaries also run on x86_64 machines without AVX2.
+export BLOOD_CPU=generic
 version=$(sed -n 's/^ *toolchain: "\([^"]*\)"/\1/p' package.blood)
 [[ $(blood --version) == "blood $version "* ]] || { echo "Build requires Blood $version." >&2; exit 1; }
 flags=()
