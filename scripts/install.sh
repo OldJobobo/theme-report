@@ -70,6 +70,10 @@ if $download; then
   # After publishing a new analyzer, verify its provenance and add its digest here
   # in a separate plugin commit. Until then, that version must use --build.
   case "$version:$arch" in
+    0.10.0:x86_64)
+      digest=976c525b0bf613a719dfed1b4cd7797288fbf9f79315266bd78f8684cf96aa06
+      source_commit=e0a47186ac9dff1f76d7c7799481b478b72c0c5f
+      ;;
     0.9.2:x86_64)
       digest=0dcc44c05f6a3b11e36a376b9fc04b73bdc791eedb9f6d39270f59f2953fe84a
       source_commit=95d946e53b744689298a7eb19d6e5e66fb4f3146
