@@ -1,17 +1,8 @@
 # Installation and use
 
-## Build
+## Requirements
 
-Build with the checked-in lockfile. Rust 1.88 or newer is required; development uses current stable Rust on x86_64 Linux.
-
-```sh
-cargo build --release --locked
-cargo test --locked
-```
-
-`bash scripts/check.sh` runs the full local check: formatting, tests, clippy, the release build, installer tests, shellcheck and, when Omarchy's Quickshell tools are installed, QML lint and panel tests. To keep cargo's downloads inside the repository, set `CARGO_HOME="$PWD/.build/cargo"`. Tests write their temporary files under `.testbed/` and never touch your live theme folder.
-
-The binary links against the system's libc, libm and libgcc; it is not fully static. Ordinary PNG, JPEG and WebP decoding happens inside the analyzer, in a size-limited child process, with no Python, Node or Lua involved. A small sRGB profile is built into the binary, so no system ICC profile is needed.
+The Linux x86_64 release contains a native executable built with Blood. It uses the system's glibc and Linux process APIs. You can install and run it without a compiler, a language runtime or root access. Ordinary PNG, JPEG and static WebP wallpapers decode in a resource-limited child process. A small sRGB profile is embedded in the executable.
 
 Some inputs need system tools:
 
@@ -24,13 +15,13 @@ Theme Report bundles neither. Without them, the affected wallpapers are reported
 
 The short version is in the README: `omarchy plugin add https://github.com/OldJobobo/theme-report.git --enable`, then `bash ~/.config/omarchy/plugins/oldjobobo.theme-report/scripts/install.sh`. `install.sh --help` lists the options.
 
-**Where the analyzer comes from.** `install.sh` uses the first of these that applies:
+**Where the analyzer comes from.** The default plugin install downloads the matching archive from GitHub over HTTPS. Its SHA-256 must match the digest pinned in `scripts/install.sh`. If the `gh` CLI is logged in, the installer also checks the source commit, version tag and release workflow against the GitHub attestation. A missing pin or failed verification stops the installation before extraction.
 
-1. `--binary FILE`, if you pass it.
-2. `--build`: builds from source with `cargo build --release --locked`. Build files go to `~/.cache/theme-report/build` (or `$CARGO_TARGET_DIR`), not the plugin folder.
-3. The `bin/theme-report` bundled in a release archive.
-4. A cargo build in the checkout's `target/` folder (or `$CARGO_TARGET_DIR`), but only if its version matches the plugin.
-5. Otherwise, it downloads the release archive for the plugin's version from GitHub over HTTPS and checks its SHA-256 against the digest pinned in `scripts/install.sh`. It never downloads or trusts a checksum alongside the archive. A replaced asset fails before extraction or execution, even without `gh`. If the `gh` CLI is logged in, attestation verification additionally requires the pinned source commit, the matching version tag, and `.github/workflows/release.yml`; any verification failure stops installation. Versions without a reviewed digest fail closed and must use `--build`. Prebuilt binaries are x86_64 only; other machines use `--build`.
+Three other ways to supply the executable are available.
+
+- `--binary FILE` installs an executable you have verified yourself.
+- `--build` compiles a source checkout with Blood 0.0.19 in a temporary directory. This leaves the plugin folder clean.
+- Running the installer from an unpacked release uses the bundled `bin/theme-report`.
 
 Before installing anything, it checks that the binary runs on this machine.
 
@@ -40,21 +31,38 @@ Before installing anything, it checks that the binary runs on this machine.
 
 **What it changes in your running desktop.** Only when installing into your own home folder, and only with your answer: it asks before running `omarchy plugin enable` and before restarting the shell to load changed widget code. When it isn't run in a terminal, it asks nothing and prints the commands instead.
 
-Release archives are built by GitHub Actions from the tagged commit (`.github/workflows/release.yml`), never on a personal machine. The workflow builds the archive twice, from two checkouts in different folders, and refuses to publish unless the bytes match. It then installs and runs the exact archive before publishing it with a signed provenance attestation. `BUILDINFO.txt` in the archive records the commit and toolchain. To check an archive:
+## Verification and source builds
 
-For the current reviewed archive:
+GitHub Actions builds each release archive twice from the tagged commit in separate folders, compares the resulting bytes and runs the exact archive before publication. `BUILDINFO.txt` records the commit, Blood version and executable digest.
+
+Before unpacking a downloaded archive, check its SHA-256 and provenance using the digest and source commit from the matching version and architecture in the trusted plugin checkout's `scripts/install.sh`. For example, from the checkout, with the archive in your Downloads folder, run the following commands.
 
 ```sh
-printf '%s  %s\n' 68ef45e65ea03bdc15da7c723df0ecd778e6859efd6def8274a78c49c6dbd531 theme-report-0.9.1-linux-x86_64.tar.gz | sha256sum -c -
-gh attestation verify theme-report-0.9.1-linux-x86_64.tar.gz -R OldJobobo/theme-report \
-  --source-digest 3407b2670c63b24dafe4f215081ba14d490d6543 \
-  --source-ref refs/tags/v0.9.1 \
+version=0.10.0
+archive="$HOME/Downloads/theme-report-$version-linux-x86_64.tar.gz"
+digest=$(awk -v key="$version:x86_64)" '$1 == key {getline; sub(/^ *digest=/,""); print; exit}' scripts/install.sh)
+commit=$(awk -v key="$version:x86_64)" '$1 == key {getline; getline; sub(/^ *source_commit=/,""); print; exit}' scripts/install.sh)
+printf '%s  %s\n' "$digest" "$archive" | sha256sum -c - &&
+gh attestation verify "$archive" -R OldJobobo/theme-report \
+  --source-digest "$commit" --source-ref "refs/tags/v$version" \
   --signer-workflow OldJobobo/theme-report/.github/workflows/release.yml
 ```
 
-**Publishing updates.** The workflow only creates new releases; it cannot replace assets on an existing release. After a new analyzer release is published, verify its archive and attestation against the expected tagged source commit and workflow, then add that archive's SHA-256 and source commit to the installer's version/architecture table in a separate reviewed plugin commit. This two-step process avoids a self-referential archive digest. Do not retag or replace published assets. The existing 0.9.1 release remains mutable on GitHub, but changing its bytes cannot change what a pinned plugin checkout accepts. A checksum downloaded from the same release is only a corruption check, not this trust anchor. Explicit `--binary`, bundled-archive and local-build installs remain caller-trusted inputs; verify an archive before unpacking or running its installer.
+**Publishing updates.** The release workflow only creates new releases. After publishing, verify the archive and attestation against the expected tagged source commit and workflow. Then add the verified SHA-256 and source commit to the installer's version table in a separate plugin commit. This keeps the archive from having to contain its own digest. Never move a published tag or replace release assets. A checksum included with the download can detect corruption but cannot protect against asset replacement.
 
-To rebuild it yourself, check out the commit in `BUILDINFO.txt` and run `bash scripts/package.sh` on Ubuntu 24.04 with the same Rust version and the `rust-docs` component. The build strips local paths, so the archive should match byte for byte.
+**Building from source.** Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and use a source checkout with its checked-in `blood/package.lock`.
+
+```sh
+bash blood/build.sh
+blood/bin/theme-report version
+bash scripts/check.sh
+```
+
+The build checks, lints and tests the analyzer in debug and release modes before compiling it. The full test suite also needs Python 3.11 or later with Pillow and jsonschema, ShellCheck, FFmpeg and ImageMagick. It runs QML lint and panel tests when the Omarchy and Quickshell tools are available. Set `OMARCHY_46_TEST_ROOT` to a matching Omarchy installation for additional tests of the 4.6 palette loader. Tests work in isolated directories.
+
+To rebuild an archive, check out the commit recorded in `BUILDINFO.txt` on Ubuntu 24.04, install the recorded Blood toolchain and run `bash scripts/package.sh`. See [the analyzer guide](https://github.com/OldJobobo/theme-report/blob/main/blood/README.md) for details.
+
+## Installed files
 
 A source or archive install and a plugin-manager install use the same plugin folder, so remove one before switching to the other.
 

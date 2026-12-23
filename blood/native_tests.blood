@@ -1,0 +1,12 @@
+namespace report
+
+test "bounded process collection keeps arguments separate and caps stdout" {
+    provide { Native, std.sys.Clock.Live } {
+        assert run_text(["/usr/bin/printf", "%s", "a b"])? == "a b"
+        assert (run_text(["/usr/bin/printf", "%s", "one\0two"]) ?? "rejected") == "rejected"
+        assert (run_text([]) ?? "rejected") == "rejected"
+        let bytes = run(["/usr/bin/printf", "%s", "12345"], 1000, 4) ?? []
+        assert bytes.is_empty()
+        assert image_kind("text") == 0
+    }
+}

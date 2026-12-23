@@ -1,0 +1,203 @@
+namespace report
+
+priv const VERSION: str = "0.10.0"
+priv const RULESET: str = "5-experimental"
+priv const PROFILE: str = "quattro-shell-2026-v1"
+
+@derive(std.Json)
+priv struct Source {
+    file: str,
+    section: str = "",
+    key: str = "",
+}
+
+@derive(std.Json)
+priv struct Finding {
+    @std.Json(rename_all: "camelCase") rule_id: str,
+    rule_version: u64 = 1,
+    category: str,
+    severity: str = "unassessed",
+    assessment_status: str = "unassessed",
+    method: str = "resolved-token",
+    scored: bool = true,
+    policy_suppressed: bool = false,
+    budget: f64,
+    assessed_budget: f64 = 0.0,
+    points_lost: f64 = 0.0,
+    blocking: bool = false,
+    mandatory: bool = false,
+    summary: str,
+    evidence: std.json.Value,
+    sources: Vec<Source>,
+    remediation: str = "Inspect the referenced colors and opacity settings. A limitation is not a theme failure.",
+}
+
+@derive(std.Json)
+priv struct Category {
+    id: str,
+    weight: f64,
+    expected: f64 = 0.0,
+    assessed: f64 = 0.0,
+    lost: f64 = 0.0,
+    score: Option<f64> = .None,
+    grade: Option<str> = .None,
+    state: str = "ready",
+    summary: str = "No problems found",
+}
+
+@derive(std.Json)
+priv struct Report {
+    @std.Json(rename_all: "camelCase") schema_version: u64 = 2,
+    analyzer_version: str = VERSION,
+    ruleset_version: str = RULESET,
+    profile: str = PROFILE,
+    omarchy_version: Option<str> = .None,
+    target: str = "materialized-path",
+    theme: str,
+    theme_path: str,
+    input_fingerprint: str,
+    state: str = "not-graded",
+    score: Option<f64> = .None,
+    grade: Option<str> = .None,
+    summary: str = "",
+    cap_reasons: Vec<str> = [],
+    categories: Vec<Category> = [],
+    findings: Vec<Finding> = [],
+    assumptions: Vec<str> = [],
+    audit_timestamp: u64,
+    watched_paths: Vec<str> = [],
+    @std.Json(omit_empty: true) runtime_contract: Option<std.json.Value> = .None,
+}
+
+priv struct Rule { id: str, category: str, budget: f64, required: bool }
+
+priv fn rule(move id: str, budget: f64, required: bool) -> Rule {
+    let category = id.splitn(".", 2)[0].clone()
+    Rule { id, category, budget, required }
+}
+
+priv fn registry() -> Vec<Rule> {
+    [
+        rule("validity.palette", 4.0, true),
+        rule("validity.roles", 8.0, true),
+        rule("validity.shell", 4.0, true),
+        rule("validity.backgrounds", 4.0, false),
+        rule("readability.foundation", 5.0, false),
+        rule("readability.selection", 4.0, false),
+        rule("readability.bar", 3.0, false),
+        rule("readability.popups", 3.0, false),
+        rule("readability.notifications", 3.0, false),
+        rule("readability.menu.selected", 4.0, false),
+        rule("readability.launcher.selected", 2.0, false),
+        rule("readability.polkit", 3.0, false),
+        rule("readability.lock", 2.0, false),
+        rule("readability.tooltip", 1.0, false),
+        rule("semantic.accent", 8.0, false),
+        rule("semantic.error-indicator", 6.0, false),
+        rule("semantic.selection", 6.0, false),
+        rule("shell.selected-fill", 8.0, false),
+        rule("shell.focus-fill", 6.0, false),
+        rule("shell.popup-border", 6.0, false),
+        rule("wallpaper.lock-model", 5.0, false),
+        rule("wallpaper.launcher-model", 5.0, false),
+    ]
+}
+
+priv fn grade(score: f64, capped: bool) -> str {
+    if score < 60.0 { "F" }
+    else if score < 70.0 || capped { "D" }
+    else if score < 80.0 { "C" }
+    else if score < 90.0 { "B" }
+    else { "A" }
+}
+
+priv fn count_noun(n: u64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+priv fn issues(problems: u64, cautions: u64) -> str {
+    let parts: Vec<str> = []
+    if problems > 0 { parts.push(count_noun(problems, "problem")) }
+    if cautions > 0 { parts.push(count_noun(cautions, "caution")) }
+    std.text.join(parts, " · ")
+}
+
+priv fn category(findings: Vec<Finding>, move id: str, weight: f64) -> Category {
+    let c = Category { id, weight }
+    let failures: u64 = 0
+    let cautions: u64 = 0
+    let capped = false
+    let limited = false
+    for f in findings {
+        if !f.scored || f.category != c.id || f.assessment_status == "not-applicable" { continue }
+        c.expected += f.budget
+        if f.policy_suppressed || f.assessed_budget < f.budget { limited = true }
+        if f.policy_suppressed { continue }
+        c.assessed += f.assessed_budget
+        c.lost += f.points_lost
+        if f.severity == "failure" {
+            failures += 1
+            if f.blocking { capped = true }
+        }
+        if f.severity == "caution" { cautions += 1 }
+    }
+    if c.expected == 0.0 {
+        c.state = "not-applicable"
+        c.summary = "No applicable checks"
+    } else if c.assessed == 0.0 {
+        c.state = "not-checked"
+        c.summary = "No supported measurements"
+    } else {
+        if limited { c.state = "limited" }
+        let value = 100.0 * (c.assessed - c.lost) / c.assessed
+        c.score = .Some(value)
+        c.grade = .Some(grade(value, capped))
+        if failures + cautions > 0 { c.summary = issues(failures, cautions) }
+    }
+    c
+}
+
+priv fn score(mut r: Report) {
+    r.cap_reasons.clear()
+    let failures: u64 = 0
+    let cautions: u64 = 0
+    for f in r.findings {
+        if f.policy_suppressed { continue }
+        if f.severity == "failure" {
+            failures += 1
+            if f.scored && f.blocking { r.cap_reasons.push(f.rule_id.clone()) }
+        }
+        if f.severity == "caution" { cautions += 1 }
+    }
+    r.categories = [
+        category(r.findings, "validity", 20.0),
+        category(r.findings, "readability", 30.0),
+        category(r.findings, "semantic", 20.0),
+        category(r.findings, "shell", 20.0),
+        category(r.findings, "wallpaper", 10.0),
+    ]
+    let assessed = 0.0
+    let lost = 0.0
+    let limited = false
+    for c in r.categories {
+        assessed += c.assessed
+        lost += c.lost
+        if c.state == "limited" || c.state == "not-checked" { limited = true }
+    }
+    if assessed == 0.0 {
+        r.grade = .None
+        r.score = .None
+        r.state = "not-graded"
+        r.summary = "No supported checks could be completed."
+        return
+    }
+    let n = 100.0 * (assessed - lost) / assessed
+    let capped = !r.cap_reasons.is_empty()
+    r.score = .Some(n)
+    r.grade = .Some(grade(n, capped))
+    r.state = if limited { "provisional" } else { "ready" }
+    r.summary = if capped { "Broken foundational inputs need fixing first." }
+        else if failures + cautions > 0 { "${issues(failures, cautions)} to review." }
+        else if limited { "The checks performed look good; some contexts could not be checked." }
+        else { "All checked areas look healthy." }
+}

@@ -7,7 +7,7 @@ import tempfile
 import jsonschema
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target/release/theme-report"
+BINARY = ROOT / "blood/bin/theme-report"
 WORK = ROOT / ".testbed/tooling"
 WORK.mkdir(parents=True, exist_ok=True)
 
@@ -110,7 +110,7 @@ with tempfile.TemporaryDirectory(dir=WORK) as temp:
     install = ["bash", str(checkout / "scripts/install.sh"), "--root", str(home), "--binary", str(BINARY), "--with-hook"]
     # With no binary to hand, the installer plans to fetch the release matching the widget.
     import os
-    env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+    env = {k: v for k, v in os.environ.items() if k != "BLOOD_OFFLINE"}
     plan = subprocess.run(["bash", str(checkout / "scripts/install.sh"), "--root", str(home), "--dry-run"],
                           cwd=ROOT, env=env, text=True, capture_output=True)
     version = json.loads((ROOT / "manifest.json").read_text())["version"]

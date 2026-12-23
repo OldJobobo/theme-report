@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the Theme Report analyzer (and, outside a plugin-manager checkout, the widget).
-# With no options it uses, in order: the binary bundled in a release archive, a matching
-# local cargo build, or the matching release from GitHub, verified against a source-pinned digest.
+# With no options it uses, in order: the binary bundled in a release archive, or
+# the matching release from GitHub, verified against a source-pinned digest.
 set -euo pipefail
 root=$HOME
 binary=""
@@ -15,7 +15,7 @@ Usage: install.sh [options]
 
   --with-hook     re-check the theme in the background after every theme switch
   --with-skill    install the theme-report agent skill for your coding agents
-  --build         build the analyzer from source with Rust instead of downloading it
+  --build         build the analyzer from source with Blood 0.0.19
   --binary FILE   install this analyzer binary
   --dry-run       show what would be installed, change nothing
   --root DIR      install into DIR instead of your home folder (for testing)
@@ -43,26 +43,26 @@ download=false
 if [[ -n $binary ]]; then
   :
 elif $build; then
-  command -v cargo >/dev/null || { echo "--build needs Rust. Install the rust package, then run this again." >&2; exit 1; }
-  # Build outside the plugin folder so build files stay out of ~/.config.
-  export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/theme-report/build}
+  [[ -f $repo/blood/package.blood ]] || { echo "Use a source checkout for --build or install the bundled binary." >&2; exit 1; }
   if $dry; then
-    echo "Would build theme-report $version with cargo into $CARGO_TARGET_DIR"
+    echo "Would compile Theme Report $version from source with Blood 0.0.19."
   else
-    echo "Building theme-report $version (this takes a few minutes)..."
-    cargo build --release --locked --manifest-path "$repo/Cargo.toml"
+    command -v blood >/dev/null || { echo "--build requires Blood 0.0.19. Omit --build to use the release binary." >&2; exit 1; }
+    work=$(mktemp -d); cleanup+=("$work")
+    # Keep the compiler store and build output outside the installed plugin.
+    mkdir -p -- "$work/blood"
+    cp -- "$repo/blood/"{package.lock,*.blood,build.sh} "$work/blood/"
+    bash "$work/blood/build.sh"
+    binary=$work/blood/bin/theme-report
   fi
-  binary=$CARGO_TARGET_DIR/release/theme-report
 elif [[ -f $repo/bin/theme-report ]]; then
   binary=$repo/bin/theme-report
-elif local_build=${CARGO_TARGET_DIR:-$repo/target}/release/theme-report && [[ -f $local_build ]] && matches "$local_build"; then
-  binary=$local_build
 else
   download=true
 fi
 if $download; then
   arch=$(uname -m)
-  [[ $arch == x86_64 ]] || { echo "There is no prebuilt analyzer for $arch. Install Rust and run: bash $repo/scripts/install.sh --build" >&2; exit 1; }
+  [[ $arch == x86_64 ]] || { echo "There is no prebuilt analyzer for $arch. See the source build instructions in docs/installation.md." >&2; exit 1; }
   command -v curl >/dev/null || { echo "Downloading the analyzer needs curl." >&2; exit 1; }
   name=theme-report-$version-linux-x86_64.tar.gz
   url=https://github.com/OldJobobo/theme-report/releases/download/v$version
@@ -86,7 +86,7 @@ if $download; then
     work=$(mktemp -d); cleanup+=("$work")
     echo "Downloading theme-report $version..."
     curl -fsSL --proto '=https' --tlsv1.2 -o "$work/$name" "$url/$name" ||
-      { echo "Could not download $url/$name" >&2; echo "To build it yourself instead: bash $repo/scripts/install.sh --build" >&2; exit 1; }
+      { echo "Could not download $url/$name" >&2; echo "To compile a source checkout, run bash $repo/scripts/install.sh --build" >&2; exit 1; }
     actual=$(sha256sum -- "$work/$name"); actual=${actual%% *}
     [[ $actual == "$digest" ]] || { echo "Source-pinned checksum mismatch for $name; nothing was installed." >&2; exit 1; }
     if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
@@ -176,7 +176,7 @@ tmp=$(mktemp -- "${receipt}.XXXXXX")
 cleanup+=("$tmp")
 # Keep ownership of installed optional files (hook, skill) during an update without their flag.
 for old in "$hookrel" "${skillrels[@]}"; do
-  printf '%s\n' "${paths[@]}" | grep -Fqx -- "$old" && continue
+  grep -Fqx -- "$old" < <(printf '%s\n' "${paths[@]}") && continue
   [[ -f $root/$old ]] || continue
   h=$(sha256sum -- "$root/$old"); h=${h%% *}
   if grep -Fqx -- "$h"$'\t'"$old" "$receipt"; then printf '%s\t%s\n' "$h" "$old" >> "$tmp"; fi

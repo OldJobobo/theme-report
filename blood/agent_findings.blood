@@ -1,0 +1,140 @@
+namespace report
+
+priv fn known_rule(id: str) -> bool {
+    for item in registry() { if item.id == id { return true } }
+    false
+}
+
+priv fn unmeasured(f: Finding) -> bool { f.policy_suppressed || f.severity == "unassessed" }
+
+priv fn selected(r: Report, kind: str, rule_id: Option<str>) -> Vec<u64> fails { Problem } {
+    let single = rule_id.is_some()
+    let wanted = rule_id.clone() ?? ""
+    if single && !known_rule(wanted) { fail problem("Unknown rule ID; use theme-report rules") }
+    if single && kind == "review" { fail problem("A review covers the whole theme; --rule does not apply.") }
+    let indices: Vec<u64> = []
+    for i in 0..r.findings.len() {
+        let f = r.findings[i]
+        if (single && f.rule_id != wanted) || !known_rule(f.rule_id) { continue }
+        if kind == "fix" && (f.policy_suppressed || (f.severity != "failure" && f.severity != "caution")) { continue }
+        if kind == "measure" && !unmeasured(f) { continue }
+        if kind == "explain" && !f.policy_suppressed && f.severity == "pass" { continue }
+        indices.push(i)
+    }
+    if !indices.is_empty() { return indices }
+    if kind == "fix" {
+        if single { fail problem("That check has no problem or caution to fix.") }
+        fail problem("Nothing to fix: the report has no problems or cautions.")
+    }
+    if kind == "measure" {
+        if single { fail problem("That check was measured.") }
+        fail problem("Every check was measured.")
+    }
+    if kind == "explain" { fail problem("Nothing to explain: every check passed.") }
+    fail problem("The report has no checks to review.")
+}
+
+priv fn fixed(n: f64, digits: u8) -> str {
+    let s = ""
+    std.text.push_f64_ties_even(mut s, n, digits)
+    s
+}
+
+priv fn decimal(n: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, n)
+    s
+}
+
+priv fn measurement(e: std.json.Value) -> str {
+    if number_prop(e, "required") is .Some(target) {
+        if number_prop(e, "contrast") is .Some(ratio) {
+            return "contrast ${fixed(ratio, 2)}:1, target ${decimal(target)}:1"
+        }
+        if number_prop(e, "oklabDistance") is .Some(d) {
+            return "OKLab separation ${fixed(d, 3)}, target ${decimal(target)}"
+        }
+    }
+    let missing = prop(e, "missingOrUnsupported")
+    let roles: Vec<str> = []
+    if missing.is_array() {
+        for i in 0..missing.len() {
+            let role = (missing.at(i) ?? .Null).as_str() ?? ""
+            if safe_name(role, 32) { roles.push(role) }
+        }
+    }
+    if roles.is_empty() { return "" }
+    let names = std.text.join(roles, ", ")
+    "missing or unsupported: $names"
+}
+
+priv fn source_keys(f: Finding) -> str {
+    let places: Map<str, str> = Map.new()
+    for s in f.sources {
+        let defaults = s.file == "profile.defaults"
+        if !defaults && s.file != "shell.toml" && s.file != "colors.toml" { continue }
+        if !safe_name(s.key, 48) || (!s.section.is_empty() && !safe_name(s.section, 32)) { continue }
+        let place = if defaults { "shell.toml" } else { s.file.clone() }
+        if !s.section.is_empty() { place.push(" [${s.section}]") }
+        if defaults { place.push(" (not set by the theme; Omarchy defaults apply)") }
+        let keys = places.get(place) ?? ""
+        if !keys.is_empty() { keys.push(", ") }
+        keys.push(s.key)
+        places.insert(place, keys)
+    }
+    let lines: Vec<str> = []
+    for place in places.keys() {
+        let keys = places.get(place) ?? ""
+        lines.push("$place: $keys")
+    }
+    std.text.join(lines, "; ")
+}
+
+priv fn finding_lines(mut out: str, f: Finding) {
+    let severity = if unmeasured(f) { "not measured" }
+        else if f.severity == "failure" { "problem" }
+        else if f.severity == "caution" { "caution" }
+        else { "note" }
+    out.push("- ${title(f.rule_id)} (${f.rule_id}) · $severity")
+    let value = measurement(f.evidence)
+    if !value.is_empty() { out.push(" · $value") }
+    out.push("\n")
+    if unmeasured(f) {
+        let why = string_prop(f.evidence, "reason")
+        if !why.is_empty() && why.len() <= 300 && !has_control(why) { out.push("  Why: $why\n") }
+    }
+    let keys = source_keys(f)
+    if !keys.is_empty() { out.push("  Keys: $keys\n") }
+    let hint = f.remediation.trim()
+    if !unmeasured(f) && !hint.is_empty() && hint != "No change needed." && hint.len() <= 300 && !has_control(hint) {
+        out.push("  Hint: $hint\n")
+    }
+}
+
+priv fn title(id: str) -> str {
+    if id == "validity.palette" { return "Palette file" }
+    if id == "validity.roles" { return "Required colors" }
+    if id == "validity.shell" { return "Shell configuration" }
+    if id == "validity.backgrounds" { return "Wallpaper media" }
+    if id == "readability.foundation" { return "Primary text" }
+    if id == "readability.selection" { return "Terminal selection" }
+    if id == "readability.bar" { return "Status bar" }
+    if id == "readability.popups" { return "Popup text" }
+    if id == "readability.notifications" { return "Notifications" }
+    if id == "readability.menu.selected" { return "Menu selection" }
+    if id == "readability.launcher.selected" { return "Launcher selection" }
+    if id == "readability.polkit" { return "Authentication prompt" }
+    if id == "readability.lock" { return "Lock screen text" }
+    if id == "readability.tooltip" { return "Tooltip text" }
+    if id == "semantic.accent" { return "Accent distinction" }
+    if id == "semantic.error-indicator" { return "Error indicator" }
+    if id == "semantic.selection" { return "Selection colors" }
+    if id == "shell.selected-fill" { return "Selected surface" }
+    if id == "shell.focus-fill" { return "Focus surface" }
+    if id == "shell.popup-border" { return "Popup boundaries" }
+    if id == "wallpaper.lock-model" { return "Lock screen over wallpaper" }
+    if id == "wallpaper.launcher-model" { return "Launcher over wallpaper" }
+    if id == "advisory.lua-syntax" { return "Lua validation" }
+    if id == "advisory.user-shell" { return "Your shell overrides" }
+    id.clone()
+}

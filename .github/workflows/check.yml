@@ -1,12 +1,17 @@
 name: Check
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          components: rustfmt, clippy
-      - run: sudo apt-get update && sudo apt-get install -y shellcheck python3-jsonschema ffmpeg imagemagick
-      - run: bash scripts/check.sh
+          persist-credentials: false
+      - run: bash scripts/ci-blood.sh
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck python3-jsonschema python3-pil ffmpeg imagemagick
+      - name: Check the Blood analyzer and installer
+        run: |
+          export PATH="$(dirname "$(command -v blood)"):/usr/bin:/bin:$PATH"
+          bash scripts/check.sh

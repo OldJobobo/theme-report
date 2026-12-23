@@ -1,0 +1,199 @@
+namespace report
+
+priv struct Contract {
+    status: str = "profile",
+    palette: bool = true,
+    resets_palette: bool = false,
+    selection: bool = true,
+    shell: bool = true,
+    unverified: Vec<str> = [],
+}
+
+priv fn contract_json(c: Contract) -> std.json.Value {
+    obj([text("status", c.status), flag("palette", c.palette), flag("selection", c.selection),
+         flag("shell", c.shell), array("unverified", c.unverified)])
+}
+
+priv fn allows(c: Contract, id: str) -> bool {
+    if id == "readability.selection" || id == "semantic.selection" { return c.selection }
+    if id == "validity.palette" || id == "validity.roles" || id == "validity.backgrounds"
+        || id == "readability.foundation" || id == "semantic.accent" || id == "semantic.error-indicator" {
+        return c.palette
+    }
+    c.shell
+}
+
+priv fn digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn keep_function(part: str, name: str) -> bool {
+    if part == "palette-loading" { return name == "loadColors" }
+    if part == "surface-defaults" {
+        return name == "pick" || name == "pickAlpha" || name == "flatColor" || name == "composed"
+    }
+    name == "styleRawNum" || name == "styleNum" || name == "styleAlpha" || name == "styleString"
+        || name == "colorFromHex" || name.ends_with("StateColor") || name.ends_with("FillFor")
+}
+
+priv fn marker(part: str, line: str) -> bool {
+    if part == "surface-defaults" { return line.contains("root.composed(") || line.contains("root.pick(") }
+    if part == "control-states" {
+        return line.contains("styleAlpha(\"") || line.contains("styleString(\"") || line.contains("styleNum(\"")
+    }
+    false
+}
+
+// 4.6 resolves each color from the new file or these defaults, never the
+// previous theme. Pin the defaults and loadColors together.
+priv const RESET_PALETTE: str = "635685e479f8544edc6c08012576858d5331c2be73bfe058a7e3b1abc5bc4310"
+
+// Track writes and aliases in the selection fallback chain. Other shell
+// guards (path validation, mixing shades, etc.) also use "]] ||".
+priv fn selection_line(line: str) -> bool {
+    if !line.contains("THEME_COLORS[") && !line.starts_with("[") && !line.starts_with("alias_theme_color ") { return false }
+    if line.starts_with("alias_theme_color ") && line.contains("legacy_palette_alias") { return true }
+    if line.contains(r#"THEME_COLORS[$key]="#) { return true }
+    for key in selection_keys() {
+        if line.contains("THEME_COLORS[$key]=") || line.starts_with("[$key]=")
+            || line.starts_with("alias_theme_color $key ") { return true }
+    }
+    false
+}
+
+priv fn extract(part: str, src: str) -> str {
+    let lines: Vec<str> = []
+    if part == "template-defaults" {
+        let sh = parse_shell(src)
+        for key in sorted_keys(sh.values) {
+            let v = sh.values.get(key) ?? ""
+            if !v.contains("{{") { lines.push("$key=$v") }
+        }
+        return std.text.join(lines, "\n")
+    }
+    let in_function = false
+    let in_defaults = false
+    let in_parser = false
+    let opened = false
+    let depth: i64 = 0
+    for line in src.lines() {
+        if part == "selection-fallbacks" {
+            let stripped = line.trim_start()
+            if stripped.starts_with("#") { continue }
+            if stripped.starts_with("parse_colors_file() {") { in_parser = true }
+            if !in_parser && !selection_line(stripped) { continue }
+            if stripped.trim() == "}" { in_parser = false }
+        } else if part == "palette-loading" && (in_defaults || line.trim_start().starts_with("readonly property var _paletteDefaults:")) {
+            in_defaults = line.trim() != "})"
+        } else {
+            if !in_function {
+                let stripped = line.trim_start()
+                if stripped.starts_with("function ") {
+                    let name = stripped[9..stripped.len()].clone().splitn("(", 2)[0].trim()
+                    in_function = keep_function(part, name)
+                    opened = false
+                    depth = 0
+                }
+            }
+            if in_function {
+                for i in 0..line.len() {
+                    if line.byte(i) == '{' {
+                        depth += 1
+                        opened = true
+                    }
+                    if line.byte(i) == '}' { depth -= 1 }
+                }
+                if opened && depth <= 0 { in_function = false }
+            } else if !marker(part, line) { continue }
+        }
+        let normalized = std.text.join(line.split_whitespace(), " ")
+        if !normalized.is_empty() && !normalized.starts_with("//") { lines.push(normalized) }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv struct Behavior { name: str, role: str, label: str, known: Vec<str> }
+
+priv fn behavior_hash(b: Behavior, files: Map<str, str>) -> str {
+    let .Some(src) = files.lookup(b.role) else { return "missing" }
+    digest(extract(b.name, src))
+}
+
+priv fn evaluate(files: Map<str, str>) -> Contract {
+    let c = Contract {}
+    if reviewed(files) {
+        c.status = "reviewed"
+        return c
+    }
+    for b in behaviors() {
+        let hash = behavior_hash(b, files)
+        if b.name == "palette-loading" && hash == RESET_PALETTE { c.resets_palette = true }
+        if b.known.contains(hash) { continue }
+        c.unverified.push(b.label.clone())
+        if b.name == "palette-loading" { c.palette = false }
+        else if b.name == "selection-fallbacks" { c.selection = false }
+        else { c.shell = false }
+    }
+    c.selection = c.selection && c.palette
+    c.shell = c.shell && c.palette
+    c.status = if !c.palette { "unsupported" }
+        else if c.shell && c.selection { "compatible" }
+        else { "partial" }
+    c
+}
+
+// Reviewed Omarchy files and normalized behavior digests for the Quattro profile.
+priv fn reviewed(files: Map<str, str>) -> bool {
+    let a = file_digest(files, "runtime.color")
+    let b = file_digest(files, "runtime.style")
+    let c = file_digest(files, "runtime.template")
+    let d = file_digest(files, "runtime.palette-fallbacks")
+    if a == "b7b0f7df6e820851a50ddc641e1a87e33b8a6adbc14149fddf2d1e4f879dd163"
+        && b == "3d09947d917633b167f08d250696302e126e608c47991c604dca969d692f6221"
+        && c == "bdc8e76a5a9a700adaca0d2fa44a2a340584892fd507e3fcbd4f9a4843765242"
+        && d == "a429ed1b18114ff3e784fc4479c6b829e9effb64c0f9d22d3b15eda4c62d86b5" { return true }
+    if a == "cc9b62e2eaf8c307aa02206d9320c3d0ca349cf8feed452a6eddf387adaa5320"
+        && b == "f5901092617ae62645597199270afd4dfb0644d596bdfff16e1834fca6ad7243"
+        && c == "bdc8e76a5a9a700adaca0d2fa44a2a340584892fd507e3fcbd4f9a4843765242"
+        && d == "a429ed1b18114ff3e784fc4479c6b829e9effb64c0f9d22d3b15eda4c62d86b5" { return true }
+    if a == "b7b0f7df6e820851a50ddc641e1a87e33b8a6adbc14149fddf2d1e4f879dd163"
+        && b == "0b2aec0b87ee0c895cedd93c4357b46c1009b7302ddc75aa6d99ad5b259e1b02"
+        && c == "bdc8e76a5a9a700adaca0d2fa44a2a340584892fd507e3fcbd4f9a4843765242"
+        && d == "a429ed1b18114ff3e784fc4479c6b829e9effb64c0f9d22d3b15eda4c62d86b5" { return true }
+    if a == "b7b0f7df6e820851a50ddc641e1a87e33b8a6adbc14149fddf2d1e4f879dd163"
+        && b == "d0a7ab5222931313b4b3831d3cc3a1d5c6c6ad9e8fcbb41b96e8af0402c05a92"
+        && c == "bdc8e76a5a9a700adaca0d2fa44a2a340584892fd507e3fcbd4f9a4843765242"
+        && d == "a429ed1b18114ff3e784fc4479c6b829e9effb64c0f9d22d3b15eda4c62d86b5" { return true }
+    if a == "08af401286831759b63279cf6d6732d666256c751864a03bd5594ea29a29f0e5"
+        && b == "f84c801f2457a93130c99cb284de2615baafea6bd15de47cf190f0b11e5598a0"
+        && c == "38461c50c432b7332a3f59673536e8a784745bf678c58dfa3dcae7e4a91196b3"
+        && d == "a429ed1b18114ff3e784fc4479c6b829e9effb64c0f9d22d3b15eda4c62d86b5" { return true }
+    false
+}
+
+priv fn behaviors() -> Vec<Behavior> {
+    [
+        Behavior { name: "palette-loading", role: "runtime.color", label: "Color.qml palette loading", known: [
+            "87a1b8b9f8a940e04b57b09ea0b23d234adbb43d96895b4ae6b8fab427f26b6d",
+            RESET_PALETTE,
+        ] },
+        Behavior { name: "surface-defaults", role: "runtime.color", label: "Color.qml surface defaults", known: [
+            "4b696117f768e417ace633004267f7df0b215e4d5448f442130aee7b213de954",
+            "490c7a43c68ad2b01063efdd29f52769a4d4715adc6440bcfe0f1038659bce5c",
+        ] },
+        Behavior { name: "control-states", role: "runtime.style", label: "Style.qml control states", known: [
+            "4e628446872c318b82c2d68da128ad287d77c50d7b12df5492c0f4fc71880406",
+            "39ed9f7a79589f8dc8e1ef964ba3af4c14de0c9b0ee6cc39260d872a7fdb25c1",
+        ] },
+        Behavior { name: "template-defaults", role: "runtime.template", label: "shell.toml.tpl defaults", known: [
+            "f83d9515c72a7b62a75db355119442a2ffce34db667fc1b5645e9e43ffe05f28",
+            "766cf5c2de9076ff67653cb3a0b787f138f7694fbd1ffae1980930d51ef077b7",
+        ] },
+        Behavior { name: "selection-fallbacks", role: "runtime.palette-fallbacks", label: "omarchy-theme-color selection fallbacks", known: [
+            "23d48b0863b6e227332b94877c7755380aa0b80164044cfbcdf2afe2239727e4",
+        ] },
+    ]
+}
+
+priv fn file_digest(files: Map<str, str>, name: str) -> str {
+    let .Some(src) = files.lookup(name) else { return "" }
+    digest(src)
+}

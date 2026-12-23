@@ -1,0 +1,152 @@
+namespace report
+
+priv struct Request {
+    cmd: str,
+    args: Vec<str> = [],
+    opts: Map<str, str> = Map.new(),
+    help: bool = false,
+}
+
+priv fn is_command(cmd: str) -> bool {
+    let commands: Vec<str> = ["audit", "rules", "explain", "runtime", "version", "prompt", "agent", "state", "decode-image"]
+    commands.contains(cmd)
+}
+
+priv fn option_allowed(cmd: str, key: str) -> bool {
+    if key == "--cache-dir" { return cmd == "audit" || cmd == "prompt" || cmd == "agent" || cmd == "state" }
+    if key == "--omarchy-root" { return cmd == "audit" || cmd == "prompt" || cmd == "agent" || cmd == "runtime" }
+    if key == "--current" || key == "--force" || key == "--profile" || key == "--format" { return cmd == "audit" }
+    if key == "--report" || key == "--rule" { return cmd == "agent" || cmd == "prompt" }
+    if key == "--window" || key == "--copy" { return cmd == "agent" }
+    key == "--theme" && cmd == "state"
+}
+
+priv fn parse(args: Vec<str>) -> Request fails { Problem } {
+    if args.is_empty() { fail problem(usage("")) }
+    let cmd = args[0].clone()
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        let topic = args.get(1) ?? ""
+        if !topic.is_empty() && !is_command(topic) { fail problem("Unknown command $topic") }
+        return Request { cmd: topic, help: true }
+    }
+    if cmd == "--version" || cmd == "-V" { return Request { cmd: "--version" } }
+    if !is_command(cmd) { fail problem("Unknown command $cmd") }
+    let r = Request { cmd: cmd.clone() }
+    let i: u64 = 1
+    let positional = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if positional || !arg.starts_with("-") || arg == "-" {
+            r.args.push(arg)
+            continue
+        }
+        if arg == "--" {
+            positional = true
+            continue
+        }
+        if arg == "--help" || arg == "-h" {
+            r.help = true
+            return r
+        }
+        let parts = arg.splitn("=", 2)
+        let name = parts[0].clone()
+        if !option_allowed(cmd, name) { fail problem("Unexpected argument $name") }
+        if r.opts.contains(name) { fail problem("Duplicate option $name") }
+        if name == "--force" || name == "--current" || name == "--window" || name == "--copy" {
+            if parts.len() > 1 { fail problem("$name takes no value") }
+            r.opts.insert(name, "")
+            continue
+        }
+        if parts.len() == 2 { r.opts.insert(name, parts[1].clone()) }
+        else {
+            if i >= args.len() || args[i].starts_with("-") { fail problem("Missing value for $name") }
+            r.opts.insert(name, args[i].clone())
+            i += 1
+        }
+    }
+    let n = r.args.len()
+    if cmd == "audit" {
+        let current = r.opts.contains("--current")
+        if (current && n != 0) || (!current && n != 1) { fail problem("Choose --current or a materialized theme path") }
+        if !current && !r.opts.contains("--profile") { fail problem("Path audits require --profile $PROFILE") }
+        if r.opts.lookup("--profile") is .Some(profile) {
+            if profile != PROFILE { fail problem("Expected --profile $PROFILE") }
+        }
+        let format = r.opts.get("--format") ?? "text"
+        if format != "text" && format != "json" { fail problem("Expected --format text or json") }
+    } else if cmd == "agent" || cmd == "prompt" {
+        let kinds: Vec<str> = ["fix", "measure", "explain", "review"]
+        if n != 1 || !kinds.contains(r.args[0]) { fail problem("Expected fix, measure, explain or review") }
+        if r.opts.contains("--copy") && r.opts.contains("--window") { fail problem("Choose --copy or --window") }
+    } else if cmd == "explain" {
+        if n != 1 || explain(r.args[0]).is_empty() { fail problem("Unknown rule ID; use theme-report rules") }
+    } else if cmd == "decode-image" {
+        if n != 1 { fail problem("Expected one image path") }
+    } else if n != 0 { fail problem("Unexpected positional argument") }
+    r
+}
+
+priv fn omarchy_root(r: Request) -> str needs { std.sys.Env } {
+    r.opts.get("--omarchy-root") ?? (std.sys.Env.var_non_empty("OMARCHY_PATH") ?? "/usr/share/omarchy")
+}
+
+priv fn config(r: Request) -> Config needs { std.sys.Env } fails { Problem } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail problem("HOME is not set") }
+    let cache_home = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? join(home, ".cache")
+    let cache = r.opts.get("--cache-dir") ?? join(cache_home, "theme-report")
+    let current = r.opts.contains("--current")
+    let theme = if current { join(home, ".local/state/omarchy/current/theme") } else { r.args.get(0) ?? "" }
+    Config {
+        theme, current, cache, omarchy: omarchy_root(r),
+        data_home: std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? join(home, ".local/share"),
+        config_home: std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? join(home, ".config"),
+        search: (std.os.env("PATH") ?? "").split(":"), home,
+    }
+}
+
+priv fn wants_json(r: Request) -> bool { r.cmd == "audit" && (r.opts.get("--format") ?? "") == "json" }
+
+priv fn execute(r: Request) -> str
+    needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    if r.help { return usage(r.cmd) }
+    if r.cmd == "--version" { return "theme-report $VERSION\n" }
+    if r.cmd == "version" { return "theme-report $VERSION · rules $RULESET · profile $PROFILE · Blood\n" }
+    if r.cmd == "rules" { return list_rules() }
+    if r.cmd == "explain" { return explain(r.args[0]) }
+    if r.cmd == "runtime" { return runtime_status(omarchy_root(r)) }
+    if r.cmd == "decode-image" {
+        let out = decode_image(r.args[0]) catch { Problem { message } => obj([text("error", message)]) }
+        return "${out.encode()}\n"
+    }
+    let cfg = config(r)?
+    if r.cmd == "state" { return "${panel_state(cfg, r.opts.lookup("--theme")).encode()}\n" }
+    if r.cmd == "prompt" || r.cmd == "agent" { return handoff(cfg, r.args[0], r.opts, r.cmd == "agent")? }
+    let report = audit(cfg, r.opts.contains("--force"))?
+    if wants_json(r) { return "${std.json.encode_pretty(report)}\n" }
+    human_report(report)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { Native } {
+        let args = std.os.args()
+        let request = parse(args) catch {
+            Problem { message } => {
+                if args.is_empty() { std.sys.Stdio.eprintln(message) }
+                else { std.sys.Stdio.eprintln("error: ${display(message)}\n\nFor more information, try '--help'.") }
+                return 2
+            }
+        }
+        let output = execute(request) catch {
+            Problem { message } => {
+                if wants_json(request) {
+                    let error = obj([uint("schemaVersion", 2), text("state", "error"), text("error", message)])
+                    std.sys.Stdio.write_out("${error.encode()}\n") ?? ()
+                } else { std.sys.Stdio.eprintln("Theme Report: ${display(message)}") }
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(output) ?? ()
+        0
+    }
+}

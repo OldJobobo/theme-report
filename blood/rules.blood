@@ -1,0 +1,118 @@
+namespace report
+
+priv fn assumptions() -> Vec<str> {
+    [
+        "Resolved-token checks do not reproduce runtime pixels or transient palette state.",
+        "Translucent application-backed surfaces use 17 reference gray backgrounds; grades describe sampled stress resilience, not live window pixels.",
+        "Wallpaper rules are fixed unblurred wallpaper stress models, not lock/launcher runtime accessibility claims.",
+        "Video uses five deterministic temporal samples of 8-bit SDR media, not every frame; decoder identity participates in the fingerprint.",
+        "Experimental semantic/state thresholds are published policy, not universal accessibility standards.",
+    ]
+}
+
+priv fn paused(row: Rule, c: Contract) -> Finding {
+    let f = finding(row)
+    let changes = std.text.join(c.unverified, ", ")
+    f.summary = "Paused: Omarchy changed how this is rendered"
+    f.evidence = obj([
+        text("reason", "This Omarchy build changed $changes in a way this analyzer version has not reviewed, so the check is paused instead of guessed."),
+        text("runtimeContract", c.status), array("unverified", c.unverified),
+    ])
+    f.remediation = "Update theme-report for this Omarchy build. `theme-report runtime` shows what changed."
+    f
+}
+
+priv fn has_source(sources: Vec<Source>, candidate: Source) -> bool {
+    for item in sources {
+        if item.file == candidate.file && item.section == candidate.section && item.key == candidate.key { return true }
+    }
+    false
+}
+
+priv fn resolve_sources(mut f: Finding, sh: Shell, user: Shell, theme_shell: bool, user_shell: bool) {
+    if f.rule_id == "validity.shell" {
+        f.sources.push(source(if theme_shell { "shell.toml" } else { "profile.defaults" }, "", ""))
+        if user_shell { f.sources.push(source("user.shell.toml", "", "")) }
+    }
+    let sources: Vec<Source> = []
+    for original in f.sources {
+        if original.key == "text+surface" { continue }
+        let item = original.clone()
+        if item.file == "shell.toml" {
+            let role = "${item.section}.${item.key}"
+            if user.values.contains(role) { item.file = "user.shell.toml" }
+            else if !item.key.is_empty() && !sh.values.contains(role) { item.file = "profile.defaults" }
+            else if !theme_shell && item.section.is_empty() && item.key.is_empty() { continue }
+        }
+        if !has_source(sources, item) { sources.push(item) }
+    }
+    f.sources = sources
+}
+
+priv fn advisory(move id: str, move summary: str, move evidence: std.json.Value, file: str, move remedy: str) -> Finding {
+    Finding {
+        rule_id: id, category: "validity", severity: "advisory", scored: false, budget: 0.0,
+        summary, evidence, sources: [source(file, "", "")], remediation: remedy,
+    }
+}
+
+priv fn check_colors(mut f: Finding, p: Palette, sh: Shell, media: Media, previous: Vec<Finding>) fails { NotFound } {
+    let bg = p.colors.get("background")?
+    let fg = p.colors.get("foreground")?
+    if f.category == "semantic" || f.rule_id == "readability.foundation" || f.rule_id == "readability.selection" {
+        check_palette(mut f, p, bg, fg)?
+    } else if f.category == "readability" {
+        check_readability(mut f, sh, p, media, bg, fg)?
+    } else if f.rule_id == "shell.popup-border" {
+        check_border(mut f, sh, p, bg)?
+    } else if f.category == "shell" {
+        check_fill(mut f, sh, p, bg, fg)?
+    } else {
+        check_wallpaper(mut f, sh, p, media, previous)?
+    }
+}
+
+// The registry is also the output order. Wallpaper rules follow readability,
+// which owns any loss already charged for the same text and surface.
+priv fn measure(mut r: Report, files: Map<str, str>, contract: Contract, media: Media) {
+    r.assumptions = assumptions()
+    r.findings.clear()
+    let rows = registry()
+    if !contract.palette {
+        for row in rows { r.findings.push(paused(row, contract)) }
+        score(mut r)
+        return
+    }
+    let raw = files.lookup("colors.toml")
+    let p = if contract.resets_palette { reset_palette(raw) } else { palette(raw) }
+    let sh = parse_shell(files.get("shell.toml") ?? "")
+    let user = parse_shell(files.get("user.shell.toml") ?? "")
+    merge_shell(mut sh, user)
+    for row in rows {
+        if !allows(contract, row.id) {
+            r.findings.push(paused(row, contract))
+            continue
+        }
+        let f = finding(row)
+        if row.id == "validity.backgrounds" { media_validity(mut f, media) }
+        else if row.category == "validity" { check_validity(mut f, p, sh, user) }
+        else { check_colors(mut f, p, sh, media, r.findings) ?? () }
+        resolve_sources(mut f, sh, user, files.contains("shell.toml"), files.contains("user.shell.toml"))
+        r.findings.push(f)
+    }
+    if files.contains("hyprland.lua") {
+        r.findings.push(advisory(
+            "advisory.lua-syntax", "Lua syntax is not assessed; theme code is never executed",
+            reason("No dialect-matched non-executing Lua validator is bundled; theme code is never executed."),
+            "hyprland.lua", "Validate with a trusted non-executing validator matching the installed Lua dialect; never run theme code for an audit.",
+        ))
+    }
+    if !user.invalid.is_empty() {
+        r.findings.push(advisory(
+            "advisory.user-shell", "Your shell.toml override has invalid values",
+            obj([array("invalidKeys", user.invalid), text("reason", "These values in ~/.config/omarchy/shell.toml are outside their valid range. They are not counted against the theme, but checks that depend on them cannot be measured.")]),
+            "user.shell.toml", "Fix or remove these keys in ~/.config/omarchy/shell.toml.",
+        ))
+    }
+    score(mut r)
+}

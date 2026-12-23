@@ -8,11 +8,11 @@ Current-theme audits copy five pieces of Omarchy's behavior. The analyzer verifi
 
 | Behavior | Source | Extract |
 | --- | --- | --- |
-| Palette loading | `Color.qml` / `ShellColor.qml` | `loadColors` |
+| Palette loading | `Color.qml` / `ShellColor.qml` | `loadColors` and the `_paletteDefaults` declaration when present |
 | Surface defaults | `Color.qml` / `ShellColor.qml` | `pick`, `pickAlpha`, `flatColor`, `composed` and every `root.composed(...)` / `root.pick(...)` declaration |
 | Control states | `Style.qml` | style token helpers, `*StateColor`, `*FillFor`, and `styleAlpha/String/Num("…")` declarations |
 | Template defaults | `default/themed/shell.toml.tpl` | literal values (template expressions excluded) |
-| Selection fallbacks | `bin/omarchy-theme-color` | `[[ … ]] ||` fallback assignments |
+| Selection fallbacks | `bin/omarchy-theme-color` | `parse_colors_file`, palette writes and aliases that can change terminal selection colors |
 
 Rule groups and what they need:
 
@@ -22,7 +22,7 @@ Rule groups and what they need:
 
 The status is:
 
-- `reviewed` when the files exactly match a reviewed set of files (the whole-file hashes in `src/contract.rs`);
+- `reviewed` when the files exactly match a reviewed set of files (the whole-file hashes in `blood/contract.blood`)
 - `compatible` when every extract matches a reviewed extract;
 - `partial` when palette loading is verified but something else is not;
 - `unsupported` otherwise.
@@ -31,7 +31,9 @@ Checks in an unverified group are unassessed, with the reason "Paused: Omarchy c
 
 Reviewed builds: Omarchy `eeff52bc` (the Qt 6.12 `ShellColor` rename) and `omarchy-dev 4.0.0.r6866.g77bfaca` are recorded as exact file sets and extracts. `4.0.0.r7017.g84cfb93` verifies as `compatible`: its `Style.qml` change adds bar icon tokens outside every extract.
 
-`theme-report runtime [--omarchy-root DIR]` prints the status, which behaviors are verified, and the extract hashes. To review a new Omarchy build: inspect the changed extract's diff against the last reviewed revision, confirm the analyzer's model still matches, then add the printed hash to the matching `KNOWN_*` list in `src/contract.rs`.
+Omarchy `4.6.0.r9538.g88171d0` verifies as `compatible`. Its shell resolves each missing color from a built-in palette. Theme Report checks those defaults along with the loader and shows when the shell uses them. A missing required role still counts as a theme problem. Unrelated shell guards no longer pause the two terminal selection checks.
+
+`theme-report runtime [--omarchy-root DIR]` prints the status, the verified behaviors and their hashes. Before accepting a new hash, compare the changed code with the last reviewed revision and check the model against the new behavior. The accepted hashes are in `behaviors()` in `blood/contract.blood`.
 
 The profile was written from these Omarchy sources: `shell/Commons/Color.qml`, `Style.qml`, `BorderGeometry.js`; `default/themed/shell.toml.tpl`; `shell/Ui/Panel.qml`, `KeyboardPanel.qml`, `WidgetButton.qml`; first-party plugin manifests; the theme-set and hook runner commands. `BorderGeometry.js` is fingerprinted for caching but not gated.
 

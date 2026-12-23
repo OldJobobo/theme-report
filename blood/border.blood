@@ -1,0 +1,105 @@
+namespace report
+
+@derive(Copy)
+priv struct Stop { color: Color, alpha: f64 }
+
+priv fn mix_channel(a: f64, b: f64, left: Stop, right: Stop, t: f64, weight: f64) -> f64 {
+    if weight == 0.0 { return 0.0 }
+    (a * left.alpha * (1.0 - t) + b * right.alpha * t) / weight
+}
+
+priv fn mix(left: Stop, right: Stop, t: f64) -> Stop {
+    let weight = left.alpha * (1.0 - t) + right.alpha * t
+    let c = Color {
+        r: mix_channel(left.color.r, right.color.r, left, right, t, weight),
+        g: mix_channel(left.color.g, right.color.g, left, right, t, weight),
+        b: mix_channel(left.color.b, right.color.b, left, right, t, weight),
+    }
+    Stop { color: c, alpha: weight }
+}
+
+priv fn decimal_component(s: str, is_alpha: bool) -> f64 fails { NotFound } {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) && !(is_alpha && b == '.') { fail NotFound {} }
+    }
+    let maximum = if is_alpha { 1.0 } else { 255.0 }
+    numeric(s)?.min(maximum).max(0.0) / maximum
+}
+
+priv fn hex_stop(hex_rgb: str, hex_alpha: str) -> Stop fails { NotFound } {
+    let c = color("#$hex_rgb").get()?
+    let high = std.enc.hex_nibble(hex_alpha.byte(0)).get()?
+    let low = std.enc.hex_nibble(hex_alpha.byte(1)).get()?
+    Stop { color: c, alpha: (high * 16 + low).to_f64() / 255.0 }
+}
+
+// Native border syntax includes both #rrggbbaa and 0xaarrggbb.
+priv fn raw_stop(token: str) -> Stop fails { NotFound } {
+    let s = token.trim().lower()
+    if !s.is_ascii() { fail NotFound {} }
+    if s == "transparent" { return Stop { color: gray(0.0), alpha: 0.0 } }
+    if s.starts_with("#") {
+        if s.len() == 4 {
+            let expanded = ""
+            for i in 1..4u64 {
+                expanded.push(s[i..i + 1])
+                expanded.push(s[i..i + 1])
+            }
+            return hex_stop(expanded, "ff")?
+        }
+        if s.len() == 7 { return hex_stop(s[1..7], "ff")? }
+        if s.len() == 9 { return hex_stop(s[1..7], s[7..9])? }
+        fail NotFound {}
+    }
+    if s.starts_with("0x") && s.len() == 10 { return hex_stop(s[4..10], s[2..4])? }
+    let rgba = s.starts_with("rgba(")
+    if (!rgba && !s.starts_with("rgb(")) || !s.ends_with(")") { fail NotFound {} }
+    let start: u64 = if rgba { 5 } else { 4 }
+    let body = s[start..s.len() - 1].clone()
+    if body.contains(",") {
+        let parts = body.split(",")
+        let count: u64 = if rgba { 4 } else { 3 }
+        if parts.len() != count { fail NotFound {} }
+        let c = Color {
+            r: decimal_component(parts[0], false)?,
+            g: decimal_component(parts[1], false)?,
+            b: decimal_component(parts[2], false)?,
+        }
+        let a = if rgba { decimal_component(parts[3], true)? } else { 1.0 }
+        return Stop { color: c, alpha: a }
+    }
+    if rgba && body.len() == 8 { return hex_stop(body[0..6], body[6..8])? }
+    if !rgba && body.len() == 6 { return hex_stop(body, "ff")? }
+    fail NotFound {}
+}
+
+priv fn parse_stop(token: str, fade: f64, p: Palette) -> Stop fails { NotFound } {
+    let st = raw_stop(token) catch {
+        NotFound {} => { return Stop { color: p.colors.get(token)?, alpha: fade } }
+    }
+    Stop { color: st.color, alpha: (st.alpha * fade * 255.0).round() / 255.0 }
+}
+
+priv fn border_colors(sh: Shell, p: Palette) -> Vec<Stop> fails { NotFound } {
+    let fade = alpha(sh, "popups.border-alpha", 1.0)?
+    let token = resolve_token(sh, sh.values.get("popups.border") ?? "accent")?
+    let solid = try { Option.Some(parse_stop(token, fade, p)?) } catch { NotFound {} => .None }
+    if solid is .Some(s) { return [s] }
+    let words = token.split_whitespace()
+    let count = words.len()
+    if count > 0 && words[count - 1].ends_with("deg") {
+        let angle = words[count - 1].strip_suffix("deg")?
+        let _ = numeric(angle)?
+        count -= 1
+    }
+    if count < 2 || count > 8 { fail NotFound {} }
+    let result: Vec<Stop> = []
+    let prev = parse_stop(words[0], fade, p)?
+    for i in 1..count {
+        let next = parse_stop(words[i], fade, p)?
+        for step in 0..=16u64 { result.push(mix(prev, next, step.to_f64() / 16.0)) }
+        prev = next
+    }
+    result
+}

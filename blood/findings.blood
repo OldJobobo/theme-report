@@ -1,0 +1,135 @@
+namespace report
+
+priv fn source(file: str, section: str, key: str) -> Source {
+    Source { file: file.clone(), section: section.clone(), key: key.clone() }
+}
+
+priv fn finding(row: Rule) -> Finding {
+    let file = if row.id == "validity.backgrounds" { "backgrounds/" }
+        else if row.id == "validity.shell" { "shell.toml" }
+        else if row.category == "validity" || row.category == "semantic"
+            || row.id == "readability.foundation" || row.id == "readability.selection" { "colors.toml" }
+        else { "shell.toml" }
+    Finding {
+        rule_id: row.id.clone(),
+        category: row.category.clone(),
+        budget: row.budget,
+        blocking: row.required,
+        mandatory: row.required,
+        summary: "Required color context unavailable",
+        evidence: reason("Required colors or opacity could not be resolved from this theme and its defaults."),
+        sources: [source(file, "", "")],
+    }
+}
+
+priv fn assess_boolean(mut f: Finding, ok: bool, move evidence: std.json.Value) {
+    f.assessment_status = "assessed"
+    f.assessed_budget = f.budget
+    f.severity = if ok { "pass" } else { "failure" }
+    f.points_lost = if ok { 0.0 } else { f.budget }
+    f.evidence = evidence
+    f.remediation = if ok { "No change needed." }
+        else if f.rule_id == "validity.palette" { "Fix the TOML syntax in colors.toml, or restore the missing palette file." }
+        else if f.rule_id == "validity.roles" { "Define supported solid background, foreground, accent, and urgent colors in colors.toml." }
+        else if f.rule_id == "validity.shell" { "Correct the invalid keys listed below in shell.toml or the user shell override." }
+        else { "Restore the missing selected background or replace the malformed media named below." }
+}
+
+priv fn metric(mut f: Finding, value: f64, required: f64, floor: f64, move evidence: std.json.Value) {
+    if !value.is_finite() { return }
+    f.assessment_status = "assessed"
+    f.assessed_budget = f.budget
+    f.severity = if value >= required { "pass" } else if value >= floor { "caution" } else { "failure" }
+    f.points_lost = if value >= required { 0.0 } else if value >= floor { f.budget / 2.0 } else { f.budget }
+    f.evidence = evidence
+    f.remediation = if value >= required { "No change needed." }
+        else { "Increase separation between these functional roles; preserve text readability." }
+}
+
+priv fn modeled(mut f: Finding, version: u64) {
+    f.rule_version = version
+    f.method = "modeled-appearance"
+}
+
+priv fn contrast_finding(mut f: Finding, fg: Color, bg: Color, required: f64, section: str, key: str) {
+    if section.is_empty() {
+        f.sources.push(source("colors.toml", "", key))
+        let pair = if key == "selection_foreground" { "selection_background" } else { "background" }
+        f.sources.push(source("colors.toml", "", pair))
+    } else {
+        f.sources.push(source("shell.toml", section, key))
+    }
+    let ratio = contrast(fg, bg)
+    let floor = if required >= 4.5 { 3.0 } else { 1.5 }
+    metric(mut f, ratio, required, floor, obj([
+        text("foreground", hex(fg)), text("effectiveBackground", hex(bg)), num("contrast", ratio),
+        num("required", required), num("floor", floor),
+    ]))
+    if f.points_lost > 0.0 {
+        let target = if required == 4.5 { "4.5" } else { "3" }
+        f.remediation = if section.is_empty() {
+            "Adjust $key or its background in colors.toml until contrast reaches $target:1."
+        } else {
+            "Adjust [$section] $key or background/background-alpha in shell.toml until contrast reaches $target:1."
+        }
+    }
+}
+
+priv fn check_palette(mut f: Finding, p: Palette, bg: Color, fg: Color) fails { NotFound } {
+    if f.rule_id == "readability.foundation" {
+        f.summary = "Foundational text contrast"
+        contrast_finding(mut f, fg, bg, 4.5, "", "foreground")
+    } else if f.rule_id == "readability.selection" {
+        f.summary = "Terminal selected text contrast"
+        let ink = p.colors.get("selection_foreground")?
+        let fill = p.colors.get("selection_background")?
+        contrast_finding(mut f, ink, fill, 4.5, "", "selection_foreground")
+    } else if f.rule_id == "semantic.accent" {
+        f.summary = "Accent indicator contrasts with the foundation"
+        contrast_finding(mut f, p.colors.get("accent")?, bg, 3.0, "", "accent")
+    } else if f.rule_id == "semantic.error-indicator" {
+        f.summary = "Error indicator contrasts with the foundation"
+        contrast_finding(mut f, p.colors.get("urgent")?, bg, 3.0, "", "red")
+    } else {
+        f.summary = "Terminal selection differs from ordinary surface"
+        let fill = p.colors.get("selection_background")?
+        let d = distance(fill, bg)
+        metric(mut f, d, 0.05, 0.02, obj([
+            num("oklabDistance", d), num("required", 0.05), num("floor", 0.02),
+            text("normalColor", hex(bg)), text("stateColor", hex(fill)),
+        ]))
+        f.sources.push(source("colors.toml", "", "selection_background"))
+    }
+}
+
+priv fn check_validity(mut f: Finding, p: Palette, sh: Shell, user: Shell) {
+    if f.rule_id == "validity.palette" {
+        f.summary = "Palette parses as TOML"
+        assess_boolean(mut f, p.parsed, obj([text("file", "colors.toml"), flag("parseable", p.parsed)]))
+    } else if f.rule_id == "validity.roles" {
+        f.summary = "Foundational roles resolve without transient state"
+        let core: Vec<str> = ["background", "foreground", "accent", "urgent"]
+        let missing: Vec<str> = []
+        for name in core {
+            if !p.colors.contains(name) { missing.push(name.clone()) }
+        }
+        let evidence: Vec<Entry> = [
+            array("missingOrUnsupported", missing), field("resolvedColors", palette_evidence(p.colors, core)),
+            field("paletteColors", palette_evidence(p.colors, sorted_keys(p.colors))),
+        ]
+        if !p.runtime_defaults.is_empty() {
+            evidence.push(field("runtimeDefaults", palette_evidence(p.runtime_defaults, core)))
+        }
+        assess_boolean(mut f, missing.is_empty(), obj(evidence))
+    } else {
+        f.summary = "Known shell domains and generated tokens are valid"
+        let overrides: Vec<str> = []
+        for key in sh.invalid {
+            if user.values.contains(key) { overrides.push(key.clone()) }
+        }
+        assess_boolean(mut f, sh.invalid.is_empty(), obj([
+            array("invalidKeys", sh.invalid), array("overriddenOnThisMachine", overrides),
+            array("ignoredLines", sh.ignored), text("parser", "runtime-line-subset"),
+        ]))
+    }
+}

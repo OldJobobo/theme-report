@@ -1,0 +1,34 @@
+namespace report
+
+test "read little and big endian EXIF orientation, including JPEG wrapper" {
+    let little: [u8] = [73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0]
+    let big: [u8] = [69,120,105,102,0,0,77,77,0,42,0,0,0,8,0,1,1,18,0,3,0,0,0,1,0,8,0,0]
+    assert exif_orientation(little) == 6
+    assert exif_orientation(big) == 8
+    for i in 0..little.len { assert exif_orientation(little[0..i]) == 1 }
+    for i in 0..big.len { assert exif_orientation(big[0..i]) == 1 }
+}
+
+test "ignore invalid EXIF directory offsets, counts and out-of-range orientations" {
+    assert exif_orientation([73,73,42,0,255,255,255,255]) == 1
+    assert exif_orientation([73,73,42,0,8,0,0,0,255,255]) == 1
+    assert exif_orientation([73,73,42,0,8,0,0,0,1,0,18,1,3,0,2,0,0,0,6,0,0,0]) == 1
+    assert exif_orientation([73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,9,0,0,0]) == 1
+}
+
+test "cover crop stays inside extreme source sizes and accepts a one-pixel image" {
+    for i in 0..8u64 {
+        assert sample_axis(i, 160, 1, 160) == 0
+        assert sample_axis(i, 90, 8192, 1310720) == 4095 || sample_axis(i, 90, 8192, 1310720) == 4096
+    }
+    let grid = raster_grid([12,34,56,255], 1, 1, 7)?
+    assert grid.len() == 64
+    for c in grid { assert hex(c) == "#0c2238" }
+}
+
+test "invalid dimensions and sampled transparency cannot yield a complete grid" {
+    let tiny = raster_grid([0,0,0,255], 2, 1, 1) ?? []
+    let transparent = raster_grid([0,0,0,254], 1, 1, 1) ?? []
+    let empty = raster_grid([], 0, 0, 1) ?? []
+    assert tiny.is_empty() && transparent.is_empty() && empty.is_empty()
+}

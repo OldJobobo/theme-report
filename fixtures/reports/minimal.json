@@ -188,7 +188,7 @@
         "decoded": 1,
         "thumbnails": {
           "backgrounds/night.png": {
-            "backend": "pinned-rust-image",
+            "backend": "blood-image",
             "gridSamples": 64,
             "sampleColors": [
               "#101315",

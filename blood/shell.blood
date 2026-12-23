@@ -1,0 +1,153 @@
+namespace report
+
+// Quattro uses a line-based subset for shell.toml. General TOML accepts extra
+// spellings that would give a false impression of the rendered result.
+priv struct Shell {
+    values: Map<str, str> = Map.new(),
+    ignored: Vec<str> = [],
+    invalid: Vec<str> = [],
+}
+
+priv fn valid_key(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '-' && b != '_' && !std.text.is_ascii_alnum(b) { return false }
+    }
+    true
+}
+
+priv fn value_token(s: str) -> Option<str> {
+    if s.starts_with("\"") || s.starts_with("'") {
+        let end = s.find_from(s[0..1], 1) ?? s.len()
+        if end == s.len() { return .None }
+        let tail = s[end + 1..s.len()].trim()
+        if !tail.is_empty() && !tail.starts_with("#") { return .None }
+        return .Some(s[1..end].clone())
+    }
+    let end = s.find("#") ?? s.len()
+    .Some(s[0..end].trim())
+}
+
+priv fn numeric(s: str) -> f64 fails { NotFound } {
+    let n = std.num.parse_f64(s) ?? std.f64.INFINITY
+    if !n.is_finite() { fail NotFound {} }
+    n
+}
+
+priv fn opacity(s: str) -> f64 fails { NotFound } {
+    let n = numeric(s)?
+    if n < 0.0 || n > 1.0 { fail NotFound {} }
+    n
+}
+
+priv fn known_section(key: str) -> bool {
+    let sections: Vec<str> = [
+        "bar", "hyprland", "controls", "spacing", "font", "popups", "tooltip",
+        "notifications", "launcher", "menu", "polkit", "lock", "image-picker",
+    ]
+    sections.contains(key)
+}
+
+priv fn known_alpha(key: str) -> bool {
+    let keys: Vec<str> = [
+        "background-alpha", "border-alpha", "scrim-alpha", "selected-background-alpha",
+        "selected-border-alpha", "unselected-border-alpha", "selection-alpha",
+        "normal-fill-alpha", "normal-border-alpha", "hover-cursor-fill-alpha",
+        "hover-cursor-border-alpha", "focus-fill-alpha", "focus-border-alpha",
+        "selected-fill-alpha", "pressed-fill-alpha", "selection-fill-alpha",
+    ]
+    keys.contains(key)
+}
+
+priv fn valid_sizes(key: str, value: str) -> bool {
+    let sizes: Vec<str> = [
+        "border-width", "normal-border-width", "hover-cursor-border-width", "focus-border-width",
+        "selected-border-width", "base-size", "scale", "size-horizontal", "size-vertical",
+    ]
+    if !sizes.contains(key) { return true }
+    let words = value.split_whitespace()
+    for w in words {
+        if (numeric(w) ?? -1.0) < 0.0 { return false }
+    }
+    !words.is_empty()
+}
+
+priv fn parse_shell(raw: str) -> Shell {
+    let sh = Shell {}
+    let section = ""
+    let index: u64 = 0
+    for raw_line in raw.lines() {
+        index += 1
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            let end = line.find("]") ?? 0
+            if end > 0 && valid_key(line[1..end]) {
+                section = line[1..end].clone()
+                continue
+            }
+        }
+        let pair = line.splitn("=", 2)
+        if pair.len() < 2 || section.is_empty() {
+            sh.ignored.push("line $index")
+            continue
+        }
+        let key = pair[0].trim()
+        if !valid_key(key) {
+            sh.ignored.push("line $index")
+            continue
+        }
+        let .Some(v) = value_token(pair[1].trim()) else {
+            sh.ignored.push("line $index")
+            continue
+        }
+        let role = "${section}.$key"
+        if !known_section(section) {
+            sh.ignored.push("unsupported key $role")
+        } else {
+            let alpha = known_alpha(key)
+            if key.ends_with("alpha") && !alpha { sh.ignored.push("unsupported key $role") }
+            if alpha && (opacity(v) ?? -1.0) < 0.0 { sh.invalid.push(role.clone()) }
+            if !valid_sizes(key, v) { sh.invalid.push(role.clone()) }
+            if v.contains("{{") { sh.invalid.push(role.clone()) }
+        }
+        sh.values.insert(role, v)
+    }
+    sh
+}
+
+priv fn merge_shell(mut sh: Shell, user: Shell) {
+    for key in user.values.keys() {
+        sh.values.insert(key.clone(), user.values.get(key) ?? "")
+    }
+    for line in user.ignored { sh.ignored.push("user.shell.toml $line") }
+}
+
+priv fn alpha(sh: Shell, key: str, fallback: f64) -> f64 fails { NotFound } {
+    let .Some(value) = sh.values.lookup(key) else { return fallback }
+    opacity(value)?
+}
+
+priv fn resolve_token(sh: Shell, key: str) -> str fails { NotFound } {
+    let token = key.clone()
+    let seen: Set<str> = Set.new()
+    loop {
+        let .Some(next) = sh.values.lookup(token) else { return token }
+        if !seen.insert(token.clone()) { fail NotFound {} }
+        token = next
+    }
+}
+
+priv fn paint(sh: Shell, key: str, fallback: Color, p: Palette) -> Color fails { NotFound } {
+    if !sh.values.contains(key) { return fallback }
+    let token = resolve_token(sh, key)?
+    if color(token) is .Some(c) { return c }
+    p.colors.get(token)?
+}
+
+priv fn default_alpha(section: str) -> f64 {
+    if section == "tooltip" { 0.97 }
+    else if section == "launcher" { 0.95 }
+    else if section == "lock" { 0.8 }
+    else { 1.0 }
+}

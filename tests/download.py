@@ -69,7 +69,7 @@ exit "${ATTEST_FAIL:-0}"
 exec /usr/bin/tar "$@"
 ''')
     env = dict(os.environ, PATH=f"{tools}:/usr/bin:/bin", CALLS=str(calls),
-               ARCHIVE=str(archive), CARGO_TARGET_DIR=str(base / "no-build"),
+               ARCHIVE=str(archive),
                TMPDIR=str(base))
 
     def run(name, *, success, **extra):

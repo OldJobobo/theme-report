@@ -1,0 +1,151 @@
+namespace report
+
+priv struct Palette {
+    parsed: bool = false,
+    colors: Map<str, Color> = Map.new(),
+    // Report built-in core colors separately so a missing theme role still
+    // fails validity and is never charged again for poor contrast.
+    runtime_defaults: Map<str, Color> = Map.new(),
+}
+
+priv fn Palette.alias(mut p: Palette, key: str, candidates: Vec<str>) {
+    if p.colors.contains(key) { return }
+    for other in candidates {
+        if p.colors.lookup(other) is .Some(c) {
+            p.colors.insert(key.clone(), c)
+            return
+        }
+    }
+}
+
+priv fn palette(raw: Option<str>) -> Palette {
+    let .Some(src) = raw else { return Palette {} }
+    let doc = toml.parse(src) ?? toml.Value.Bool { v: false }
+    let toml.Value.Table { entries } = doc else { return Palette {} }
+    let p = Palette { parsed: true }
+    for entry in entries {
+        if entry.value is toml.Value.Str { v: s } {
+            if color(s) is .Some(c) { p.colors.insert(entry.key.clone(), c) }
+        }
+    }
+    p.alias("background", ["color0"])
+    p.alias("foreground", ["color7"])
+    p.alias("accent", ["color4"])
+    p.alias("urgent", ["red"])
+    p.alias("muted", ["color8"])
+    p.alias("bright_foreground", ["color15", "foreground"])
+    p.alias("selection", ["selection_background", "color8", "color0", "background"])
+    p.alias("selection_background", ["selection"])
+    p.alias("selection_foreground", ["bright_foreground"])
+
+    // The runtime reads these two keys in file order, even inside a table.
+    for line in src.lines() {
+        let parts = line.splitn("=", 2)
+        if parts.len() != 2 { continue }
+        let key = parts[0].trim()
+        if key != "red" && key != "color1" { continue }
+        let token = parts[1].trim()
+        if !token.is_ascii() { continue }
+        let start: u64 = 0
+        while start < token.len() && (token.byte(start) == 34 || token.byte(start) == 39) { start += 1 }
+        if token.len() >= start + 7 {
+            if color(token[start..start + 7]) is .Some(c) { p.colors.insert("urgent", c) }
+        }
+    }
+    p
+}
+
+// Color.qml accepts a complete six-digit token with matching quotes (or
+// none), optionally followed by a comment. Never accept a hex prefix.
+priv fn palette_token(s: str) -> Option<Color> {
+    if s.starts_with("\"") || s.starts_with("'") { return color(value_token(s) ?? "") }
+    if s.len() < 7 || !s.starts_with("#") { return .None }
+    for i in 1..7u64 {
+        if s.byte(i) >= 128 { return .None }
+    }
+    let tail = s[7..s.len()].trim()
+    if !tail.is_empty() && !tail.starts_with("#") { return .None }
+    color(s[0..7])
+}
+
+// Keep the list of terminal inputs shared with the runtime verifier.
+priv fn selection_keys() -> Vec<str> {
+    [
+        "selection", "selection_background", "selection_foreground", "bright_foreground",
+        "background", "foreground", "color0", "color7", "color8", "color15", "bg", "fg", "bright_fg",
+    ]
+}
+
+// Terminal colors are resolved by omarchy-theme-color, independently of
+// the shell. A nonempty, unsupported value blocks its fallback.
+priv fn terminal_pair(mut values: Map<str, str>, raw_key: str, raw_value: str) {
+    let key = raw_key.replace(" ", "").replace("'", "").replace("\"", "")
+    if !selection_keys().contains(key) { return }
+    let parts = raw_value.replace("'", "\"").splitn("\"", 3)
+    let value = if parts.len() > 1 { parts[1].clone() } else { raw_value.trim() }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_alnum(c) && !terminal_punctuation(c) { return }
+    }
+    values.insert(key, value)
+}
+
+priv fn terminal_punctuation(c: u8) -> bool {
+    c == '#' || c == '(' || c == ')' || c == ',' || c == '.' || c == '_' || c == '+'
+        || c == '/' || c == '%' || c == ' ' || c == '-'
+}
+
+priv fn terminal_role(mut p: Palette, values: Map<str, str>, role: str, keys: Vec<str>) {
+    for key in keys {
+        let value = values.get(key) ?? ""
+        if value.is_empty() { continue }
+        if color(value) is .Some(c) { p.colors.insert(role.clone(), c) }
+        return
+    }
+}
+
+priv fn reset_palette(raw: Option<str>) -> Palette {
+    let src = raw.clone() ?? ""
+    let doc = toml.parse(src) ?? toml.Value.Bool { v: false }
+    let p = Palette { parsed: raw.is_some() && doc is toml.Value.Table { .. } }
+    let terminal: Map<str, str> = Map.new()
+    for line in src.lines() {
+        let parts = line.splitn("=", 2)
+        if parts.len() != 2 || line.trim_start().starts_with("#") { continue }
+        terminal_pair(mut terminal, parts[0], parts[1])
+        let key = parts[0].trim()
+        if key.is_empty() || !valid_key(key) { continue }
+        let .Some(c) = palette_token(parts[1].trim()) else { continue }
+        if key == "urgent" || key == "warning" || key == "selection" || key == "selection_background"
+            || key == "selection_foreground" || key == "bright_foreground" { continue }
+        p.colors.insert(key.clone(), c)
+        if key == "red" || key == "color1" { p.colors.insert("urgent", c) }
+        if key == "yellow" || key == "color3" { p.colors.insert("warning", c) }
+    }
+    p.alias("background", ["color0"])
+    p.alias("foreground", ["color7"])
+    p.alias("accent", ["color4"])
+    p.alias("muted", ["color8", "foreground"])
+    p.alias("splash_foreground", ["foreground"])
+    p.alias("splash_background", ["background"])
+    p.alias("splash_accent", ["accent"])
+    if !p.colors.contains("warning") { p.colors.insert("warning", rgb(196, 163, 90)) }
+    if !p.colors.contains("foreground") { p.runtime_defaults.insert("foreground", rgb(202, 204, 204)) }
+    if !p.colors.contains("background") { p.runtime_defaults.insert("background", rgb(16, 19, 21)) }
+    if !p.colors.contains("accent") { p.runtime_defaults.insert("accent", rgb(202, 204, 204)) }
+    if !p.colors.contains("urgent") { p.runtime_defaults.insert("urgent", rgb(165, 85, 85)) }
+
+    terminal_role(mut p, terminal, "bright_foreground", ["bright_foreground", "bright_fg", "color15", "foreground", "fg", "color7"])
+    terminal_role(mut p, terminal, "selection", ["selection", "selection_background", "color8", "background", "bg", "color0"])
+    terminal_role(mut p, terminal, "selection_background", ["selection_background", "selection", "color8", "background", "bg", "color0"])
+    terminal_role(mut p, terminal, "selection_foreground", ["selection_foreground", "bright_foreground", "bright_fg", "color15", "foreground", "fg", "color7"])
+    p
+}
+
+priv fn palette_evidence(colors: Map<str, Color>, roles: Vec<str>) -> std.json.Value {
+    let result = std.json.object()
+    for key in roles {
+        if colors.lookup(key) is .Some(c) { result.push(key, .Str { value: hex(c) }) }
+    }
+    result.finish()
+}

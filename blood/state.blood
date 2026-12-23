@@ -1,0 +1,96 @@
+namespace report
+
+priv fn first_line(path: str) -> str needs { std.sys.Fs } {
+    let value = read_text(path, 4096) ?? ""
+    value.splitn("\n", 2)[0].trim()
+}
+
+priv fn safe_name(s: str, max: u64) -> bool {
+    if s.is_empty() || s.len() > max || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c <= 159) }
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() { if is_control(c) { return true } }
+    false
+}
+
+priv fn display(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 9 { out.push("\\t") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 0 { out.push("\\0") }
+        else if is_control(c) {
+            out.push("\\u{")
+            std.text.push_hex_u64(mut out, c.to_u64(), 1)
+            out.push("}")
+        } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+priv fn default_agent(cfg: Config) -> str needs { std.sys.Fs } {
+    let name = first_line(join(cfg.home, ".config/omarchy/defaults/agent"))
+    if safe_name(name, 32) { name } else { "" }
+}
+
+priv fn active_theme(cfg: Config) -> str needs { std.sys.Fs } {
+    first_line(join(cfg.home, ".local/state/omarchy/current/theme.name"))
+}
+
+priv fn object_file(path: str, limit: u64) -> std.json.Value needs { std.sys.Fs } {
+    let bytes = bounded(path, limit) ?? std.bytes.Bytes.new()
+    let result = std.json.Value.parse_bytes(bytes) ?? .Null
+    if result.is_object() { result } else { .Null }
+}
+
+priv fn optional_string(value: str) -> std.json.Value {
+    if value.is_empty() { .Null } else { .Str { value: value.clone() } }
+}
+
+priv fn review_text(body: str) -> str {
+    let n: u64 = 0
+    let out = ""
+    for c in body.chars() {
+        if n == 40000 { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
+priv fn review_state(cfg: Config, theme: str) -> std.json.Value needs { std.sys.Fs } {
+    if !safe_name(theme, 64) || !std.text.is_ascii_alnum(theme.byte(0)) { return .Null }
+    let dir = join(cfg.cache, "reviews")
+    let path = join(dir, "$theme.md")
+    let meta = object_file(join(dir, "$theme.json"), 65536)
+    let error = ""
+    let value: std.json.Value = .Null
+    let bytes = try { Option.Some(bounded(path, 262144)?) } catch { Problem { .. } => .None }
+    if bytes is .Some(raw) {
+        if std.bytes.is_valid_utf8(raw) { value = .Str { value: review_text(raw.to_str() ?? "") } }
+        else { error = "The saved review is not UTF-8 text." }
+    } else if link_info(path).is_some() {
+        error = "The saved review could not be read: it must be a regular file under 256 KiB."
+    }
+    obj([text("theme", theme), field("text", value), field("meta", meta), field("problem", optional_string(error))])
+}
+
+// No re-audit, theme content reads or writes on the bar's state path.
+priv fn panel_state(cfg: Config, requested: Option<str>) -> std.json.Value needs { std.sys.Fs } {
+    let report = object_file(join(cfg.cache, "current.json"), REPORT_LIMIT)
+    let name = requested.clone() ?? string_prop(report, "theme")
+    obj([
+        uint("schemaVersion", 1), field("themeName", optional_string(active_theme(cfg))),
+        field("agent", optional_string(default_agent(cfg))), field("report", report),
+        field("review", review_state(cfg, name)),
+    ])
+}

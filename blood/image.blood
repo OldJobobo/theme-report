@@ -1,0 +1,162 @@
+namespace report
+
+priv const PROFILED: str = "unsupported-image: embedded ICC profile"
+
+priv struct Sampled {
+    colors: Vec<Color>,
+    evidence: Vec<Entry>,
+}
+
+priv fn sample_grid(raw: [u8], channels: u64) -> Vec<Color> fails { Problem } {
+    if (channels != 3 && channels != 4) || raw.len != 160 * 90 * channels {
+        fail problem("managed-image thumbnail returned invalid RGB size")
+    }
+    let colors: Vec<Color> = []
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let offset = (((2 * y + 1) * 90 / 16) * 160 + (2 * x + 1) * 160 / 16) * channels
+            if channels == 4 && raw[offset + 3] != 255 {
+                fail problem("unsupported-image: sampled image transparency")
+            }
+            colors.push(rgb(raw[offset], raw[offset + 1], raw[offset + 2]))
+        }
+    }
+    colors
+}
+
+priv fn check_png(bytes: [u8]) -> (u8, u64) fails { Problem } {
+    let pos: u64 = 8
+    let size = bytes.len
+    let profiled = false
+    let orientation: u8 = 1
+    let unsupported = ""
+    while pos + 12 <= bytes.len {
+        let n = std.bytes.load_u32_be(bytes, pos).to_u64()
+        let end = pos + 12 + n
+        if end > bytes.len { fail problem("invalid-image: truncated PNG chunk") }
+        let kind = bytes[pos + 4..pos + 8]
+        if std.bytes.eq(kind, "acTL") { fail problem("unsupported-image: animated PNG") }
+        if std.bytes.eq(kind, "gAMA") && (n != 4 || std.bytes.load_u32_be(bytes, pos + 8) != 45455) {
+            unsupported = "unsupported-image: non-sRGB PNG gamma"
+        }
+        if std.bytes.eq(kind, "cHRM") {
+            unsupported = "unsupported-image: explicit PNG chromaticity requires color management"
+        }
+        if std.bytes.eq(kind, "iCCP") { profiled = true }
+        if std.bytes.eq(kind, "eXIf") { orientation = exif_orientation(bytes[pos + 8..end - 4]) }
+        // Padding after IEND participates in the snapshot hash, not the raster.
+        if std.bytes.eq(kind, "IEND") { size = end; break }
+        pos = end
+    }
+    if profiled { fail problem(PROFILED.clone()) }
+    if !unsupported.is_empty() { fail problem(unsupported) }
+    (orientation, size)
+}
+
+priv fn decode_pixels(bytes: [u8]) -> Vec<Color> fails { Problem } {
+    let (orientation, size) = match image_kind(bytes) {
+        1 => check_png(bytes)?,
+        2 => (jpeg_orientation(bytes)?, bytes.len),
+        3 => (webp_orientation(bytes)?, bytes.len),
+        0 => fail problem("unsupported-image: unknown format"),
+        _ => fail problem("unsupported-image: static PNG/JPEG/WebP only"),
+    }
+    let picture = raster(bytes[0..size]) catch {
+        image.Error.PixelLimit { .. } => fail problem("image pixel limit"),
+        image.Error.Unsupported => fail problem("unsupported-image: unsupported raster encoding"),
+        image.Error.Malformed => fail problem("invalid-image: malformed image data"),
+        Problem { message } => fail problem(message),
+    }
+    raster_grid(picture.pixels, picture.w.to_u64(), picture.h.to_u64(), orientation)?
+}
+
+// Invoked only in the isolated decode-image child.
+priv fn decode_image(path: str) -> std.json.Value needs { Native, std.sys.Fs } fails { Problem } {
+    if !limits(536870912, 4) { fail problem("cannot establish decoder resource limits") }
+    let bytes = bounded(path, DISK_LIMIT)?
+    let colors = decode_pixels(bytes)?
+    let values: Vec<Vec<f64>> = []
+    for c in colors { values.push([c.r, c.g, c.b]) }
+    obj([array("samples", values)])
+}
+
+priv fn native_sample(path: str) -> Vec<Color> needs { Native, std.sys.Clock } fails { Problem } {
+    let raw = run(["/proc/self/exe", "decode-image", path.clone()], 6000, 32768) catch {
+        Problem { message } => {
+            if message == "media decoding deadline exceeded" { fail problem("decoder deadline exceeded") }
+            fail problem("decoder resource limit or crash")
+        }
+    }
+    let doc = std.json.Cursor.new(raw)
+    if (doc.opt_str("error") ?? .None) is .Some(msg) { fail problem(msg) }
+    let samples = try { doc.field("samples")?.decode<Vec<Vec<f64>>>()? }
+        catch { std.json.Bad { .. } => fail problem("invalid decoder response") }
+    if samples.len() != 64 { fail problem("invalid decoder response") }
+    let colors: Vec<Color> = []
+    for row in samples {
+        if row.len() != 3 { fail problem("invalid decoder response") }
+        colors.push(Color { r: row[0], g: row[1], b: row[2] })
+    }
+    colors
+}
+
+priv fn managed_sample(path: str, format: i32, tool: str, why: str, mut stage: Stage) -> Sampled
+    needs { Native, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if format < 1 || format > 3 { fail problem("unsupported-image: managed thumbnails support PNG/JPEG/WebP only") }
+    let coder = if format == 1 { "PNG" } else if format == 2 { "JPEG" } else { "WEBP" }
+    let profile = scratch(mut stage, ".icc")?
+    write_private(profile, srgb(), false) catch { std.sys.IoError { .. } => fail problem("Cannot write sRGB profile") }
+    defer remove(profile)
+    let args: Vec<str> = [
+        "/usr/bin/env", "MAGICK_OCL_DEVICE=OFF", "MAGICK_THREAD_LIMIT=1", "OMP_NUM_THREADS=1", tool.clone(),
+        "-limit", "memory", "256MiB", "-limit", "map", "0", "-limit", "disk", "0",
+        "-limit", "width", "16384", "-limit", "height", "16384", "-limit", "area", "64MP",
+        "-define", "jpeg:size=160x90", "$coder:${path}[0]", "-auto-orient", "-profile", profile.clone(),
+        "-filter", "Point", "-resize", "160x90^", "-gravity", "center", "-background", "none",
+        "-alpha", "on", "-extent", "160x90", "-depth", "8", "RGBA:-",
+    ]
+    let raw = run(args, 4000, 57600) catch {
+        Problem { message } => fail problem("managed-image thumbnail unavailable or resource limited (requires ImageMagick with LCMS): $message")
+    }
+    Sampled {
+        colors: sample_grid(raw, 4)?,
+        evidence: [
+            text("backend", "imagemagick-lcms-thumbnail-v4"), text("inputReason", why),
+            text("colorManagement", "embedded ICC converted to canonical sRGB when present; untagged decoded channels assumed sRGB"),
+            uint("thumbnailWidth", 160), uint("thumbnailHeight", 90), uint("gridSamples", 64),
+            text("jpegDecode", "decoder-assisted reduction when available"),
+            text("scope", "representative color-managed thumbnail, not an exhaustive source pixel minimum"),
+        ],
+    }
+}
+
+priv fn sample_image(path: str, size: u64, tool: str, has_tool: bool, mut stage: Stage) -> Sampled
+    needs { Native, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let head = header(path) ?? std.bytes.Bytes.new()
+    if head.len() < 2 { fail problem("invalid-image: truncated image header") }
+    let format = image_kind(head)
+    if size > IMAGE_LIMIT && has_tool && head.view_of()[0] == 255 && head.view_of()[1] == 216 {
+        return managed_sample(path, format, tool, "large encoded JPEG; decoder-assisted thumbnail", mut stage)?
+    }
+    let colors = native_sample(path) catch {
+        Problem { message } => {
+            if message.starts_with(PROFILED) || message.starts_with("image resource limit:") || message == "image pixel limit" {
+                return managed_sample(path, format, tool, message, mut stage)?
+            }
+            fail problem(message)
+        }
+    }
+    Sampled {
+        colors,
+        evidence: [text("backend", "blood-image"), uint("thumbnailWidth", 160),
+                   uint("thumbnailHeight", 90), uint("gridSamples", 64)],
+    }
+}
+
+priv fn sample_bytes(data: [u8], tool: str, available: bool, mut stage: Stage)
+    -> Sampled needs { Native, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let path = scratch(mut stage, "")?
+    write_private(path, data, false) catch { std.sys.IoError { .. } => fail problem("Cannot stage image") }
+    defer remove(path)
+    sample_image(path, data.len, tool, available, mut stage)?
+}

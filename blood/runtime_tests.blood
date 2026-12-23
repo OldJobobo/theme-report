@@ -1,0 +1,64 @@
+namespace report
+
+test "4.6 resolves named stops before ANSI aliases and signal colors in file order" {
+    let p = reset_palette(.Some("background='#102030'\ncolor0='#222222'\ncolor7='#eeeeee'\naccent='#ba5511'\ncolor4='#0000ff'\nred='#991111'\nyellow='#ffee00'\n[extra]\ncolor1='#ee7777'\ncolor3='#feba31'\nurgent='#123456'\nwarning='#654321'\n"))
+    assert p.parsed && p.runtime_defaults.is_empty()
+    assert hex(p.colors.get("background")?) == "#102030"
+    assert hex(p.colors.get("accent")?) == "#ba5511"
+    assert hex(p.colors.get("splash_accent")?) == "#ba5511"
+    assert hex(p.colors.get("muted")?) == "#eeeeee"
+    assert hex(p.colors.get("urgent")?) == "#ee7777"
+    assert hex(p.colors.get("warning")?) == "#feba31"
+    assert hex(p.colors.get("selection_background")?) == "#102030"
+    assert hex(p.colors.get("selection_foreground")?) == "#eeeeee"
+}
+
+test "4.6 matches whole tokens and ignores malformed overrides without losing valid colors" {
+    let p = reset_palette(.Some("color0 = #abcdef # test\ncolor7 = \"#fffFFF\" # hello\ncolor4='#0000ff'\naccent='#123456ff'\ncolor1='#cc1100'\nred='#ab0022' junk\nmuted='#303030'\ncolor8='#111111'\n"))
+    assert !p.parsed
+    assert hex(p.colors.get("background")?) == "#abcdef"
+    assert hex(p.colors.get("foreground")?) == "#ffffff"
+    assert hex(p.colors.get("accent")?) == "#0000ff"
+    assert hex(p.colors.get("urgent")?) == "#cc1100"
+    assert hex(p.colors.get("muted")?) == "#303030"
+    assert hex(p.colors.get("warning")?) == "#c4a35a"
+    assert palette_token("'#abcdef\"").is_none()
+    assert palette_token("#abcdeé").is_none()
+    assert palette_token("#fff000x").is_none()
+    assert hex(palette_token("#fff000 # café").get()?) == "#fff000"
+}
+
+test "built-in defaults are visible but do not satisfy missing core roles" {
+    let p = reset_palette(.Some("urgent='#123456'\nwarning='#010203'\n"))
+    assert p.parsed
+    let f = finding(registry()[1])
+    check_validity(mut f, p, Shell {}, Shell {})
+    assert f.blocking && f.severity == "failure"
+    let defaults = prop(f.evidence, "runtimeDefaults")
+    assert string_prop(defaults, "foreground") == "#cacccc"
+    assert string_prop(defaults, "background") == "#101315"
+    assert string_prop(defaults, "accent") == "#cacccc"
+    assert string_prop(defaults, "urgent") == "#a55555"
+    assert !p.colors.contains("selection_foreground") && !p.colors.contains("selection_background")
+    assert !reset_palette(.None).parsed
+}
+
+test "terminal aliases and explicit unsupported values are independent of shell stops" {
+    let p = reset_palette(.Some("background='#111111'\ncolor0='#222222'\nbright_fg='#eeeeee'\ncolor15='#cccccc'\ncolor8='#999999'\nselection='#333333'\nselection_background='#444444'\n"))
+    assert hex(p.colors.get("selection")?) == "#333333"
+    assert hex(p.colors.get("selection_background")?) == "#444444"
+    assert hex(p.colors.get("selection_foreground")?) == "#eeeeee"
+    let t = reset_palette(.Some("color0='#123456'\nbg='#222222'\ncolor7='#ffffff'\nselection_foreground='rgba(1,2,3,0.5)'\n"))
+    assert !t.colors.contains("selection_foreground")
+    assert hex(t.colors.get("selection_background")?) == "#222222"
+    assert hex(t.colors.get("background")?) == "#123456"
+}
+
+test "selection verification follows inputs but ignores unrelated Bash guards" {
+    let line = r#"[[ ${THEME_COLORS[selection]} ]] || THEME_COLORS[selection]="${THEME_COLORS[color8]}""#
+    let guard = "[[ -f /tmp/theme ]] || return 1\n"
+    assert extract("selection-fallbacks", "$guard$line") == line
+    assert extract("selection-fallbacks", line.replace("color8", "color7")) != line
+    assert extract("selection-fallbacks", "[bright_foreground]=bright_fg") != ""
+    assert extract("selection-fallbacks", "# $line") == ""
+}

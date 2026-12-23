@@ -1,0 +1,71 @@
+namespace report
+
+priv fn decoder_version(name: str, fallback: str) -> str needs { Native, std.sys.Clock } {
+    run_text([name.clone(), "-version"]) ?? "$fallback: unavailable"
+}
+
+priv fn hash_sized(mut h: std.crypto.Sha256, data: [u8]) {
+    let length: Vec<u8> = []
+    length.push_u64_be(data.len)
+    h.update(length)
+    h.update(data)
+}
+
+// Preserve the exact order and length prefixes of manifest v4. Theme paths,
+// timestamps and metadata belong to the separate fast-cache key.
+priv fn fingerprint(s: Snapshot, tool: str) -> str needs { Native, std.sys.Clock } {
+    let h = std.crypto.Sha256.new()
+    h.update("manifest-v4\0rules-v4\0model-v4\0")
+    h.update(VERSION)
+    h.update(PROFILE)
+    let has_images = false
+    let has_video = false
+    for key in sorted_keys(s.files) {
+        if is_background(key) { has_images = true }
+        if s.files.get_view(key) is .Some(data) {
+            hash_sized(mut h, key)
+            hash_sized(mut h, data.view_of())
+        }
+    }
+    let disk = sorted_keys(s.disk)
+    for key in disk {
+        if s.disk.get_view(key) is .Some(file) {
+            if file.format == "image" { has_images = true } else { has_video = true }
+        }
+    }
+    if has_images {
+        let version = decoder_version(tool, "magick")
+        h.update("thumbnail-model:v4-preserved-alpha\n$version\nsrgb-profile:${digest(srgb())}")
+    }
+    if has_video {
+        h.update(decoder_version("ffprobe", "ffprobe"))
+        h.update("\n")
+        h.update(decoder_version("ffmpeg", "ffmpeg"))
+    }
+    for pass in 0..2u64 {
+        for key in disk {
+            let .Some(file) = s.disk.get_view(key) else { continue }
+            if (file.format == "image") != (pass == 1) { continue }
+            h.update("\0video-content\0")
+            hash_sized(mut h, key)
+            h.update(file.hash)
+            h.update(file.format)
+        }
+    }
+    for key in sorted_keys(s.unsupported) {
+        h.update("\0unsupported-background\0")
+        hash_sized(mut h, key)
+        if s.unsupported.get_view(key) is .Some(description) { hash_sized(mut h, description.clone()) }
+    }
+    for name in s.ignored {
+        h.update("\0ignored-background\0")
+        h.update(name)
+    }
+    for key in sorted_keys(s.paths) {
+        if !s.files.contains(key) && !s.disk.contains(key) && !s.unsupported.contains(key) {
+            h.update(key)
+            h.update("\0missing\0")
+        }
+    }
+    std.enc.hex_32(h.finish())
+}

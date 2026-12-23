@@ -1,0 +1,170 @@
+namespace report
+
+priv struct Stage {
+    cache: str,
+    path: str = "",
+    next: u64 = 0,
+}
+
+priv fn scratch(mut stage: Stage, suffix: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if stage.path.is_empty() {
+        prepare(stage.cache)?
+        let folder = join(stage.cache, "run-${std.os.current_pid()}")
+        std.sys.Fs.create_dir_mode(folder, 448) catch {
+            std.sys.IoError { .. } => fail problem("Cannot create private staging directory $folder")
+        }
+        stage.path = folder
+    }
+    stage.next += 1
+    join(stage.path, "media-${stage.next}$suffix")
+}
+
+priv fn cleanup(stage: Stage) needs { std.sys.Fs } {
+    if stage.path.is_empty() { return }
+    std.sys.Fs.remove_tree(stage.path) ?? ()
+}
+
+priv struct DiskMedia {
+    path: str,
+    hash: str,
+    format: str,
+    size: u64,
+}
+
+priv struct Snapshot {
+    theme: str,
+    paths: Map<str, str> = Map.new(),
+    files: Map<str, std.bytes.Bytes> = Map.new(),
+    texts: Map<str, str> = Map.new(),
+    disk: Map<str, DiskMedia> = Map.new(),
+    unsupported: Map<str, str> = Map.new(),
+    ignored: Vec<str>,
+    fingerprint: str = "",
+    started: u64,
+    memory: u64 = 0,
+    disk_bytes: u64 = 0,
+}
+
+priv fn save_in_memory(mut s: Snapshot, key: str, path: str, image: bool) needs { std.sys.Fs } fails { Problem } {
+    let bytes = bounded(path, if image { IMAGE_LIMIT } else { TEXT_LIMIT })?
+    s.memory += bytes.len()
+    if s.memory > 134217728 { fail problem("Snapshot exceeds 128 MiB") }
+    if !image {
+        if std.bytes.is_valid_utf8(bytes) {
+            s.texts.insert(key.clone(), bytes.to_str() ?? "")
+        } else if key == "theme.name" || key.starts_with("runtime.") {
+            s.texts.insert(key.clone(), std.text.from_utf8_lossy(bytes))
+        } else if key != "colors.toml" { s.texts.insert(key.clone(), "") }
+    }
+    s.files.insert(key.clone(), bytes)
+}
+
+priv fn descriptor(path: str, st: std.sys.Stat) -> str {
+    let seconds = st.modified.ns / 1000000000
+    let nanos = st.modified.ns % 1000000000
+    "file=${leaf(path)}; bytes=${st.len}; modified=SystemTime { tv_sec: $seconds, tv_nsec: $nanos }"
+}
+
+// Read disk-sized inputs in bounded chunks. The snapshot and digest cover the
+// same open file description, and the decoder never sees the live pathname.
+priv fn stream_copy(path: str, dest: str, before: std.sys.Stat, total: u64, started: u64)
+    -> str needs { std.sys.Fs, std.sys.Clock, Native } fails { Problem, std.sys.IoError } {
+    let input = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    let meta = std.sys.Fs.stat_fd(input)?
+    if !(meta.kind is .File) || meta.inode != before.inode || meta.dev != before.dev {
+        fail problem("unstable-input: media changed during capture")
+    }
+    let out = new_file(dest)?
+    defer std.sys.Fs.close_quiet(move out)
+    let hash = std.crypto.Sha256.new()
+    let block = std.bytes.Bytes.with_capacity(65536)
+    let offset: u64 = 0
+    loop {
+        check_cancel()?
+        if now_ms() - started > 10000 { fail problem("Media capture deadline exceeded") }
+        block.clear()
+        let n = std.sys.Fs.read_at(input, offset, 65536, mut block)?
+        if n == 0 { break }
+        offset += n
+        if offset > DISK_LIMIT || total + offset > 1073741824 {
+            fail problem("Media changed beyond snapshot byte limit")
+        }
+        hash.update(block)
+        std.sys.Fs.write_all(out, block)?
+    }
+    let after = std.sys.Fs.stat_fd(input)?
+    if offset != before.len || after.len != before.len || after.modified.ns != before.modified.ns {
+        fail problem("unstable-input: media changed during capture")
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn save_background(mut s: Snapshot, role: str, path: str, mut stage: Stage)
+    needs { std.sys.Fs, std.sys.Clock, Native } fails { Problem } {
+    let .Some(st) = info(path) else { return }
+    if !(st.kind is .File) {
+        s.unsupported.insert(role.clone(), "not a regular file")
+        return
+    }
+    let raw = header(path) catch { std.sys.IoError { .. } => fail problem("Cannot read $path") }
+    let ext = extension(path)
+    let magic = image_kind(raw)
+    let image = image_ext(ext) || (magic >= 1 && magic <= 3)
+    if image && st.len <= IMAGE_LIMIT {
+        save_in_memory(mut s, role, path, true)?
+        return
+    }
+    let format = if image { "image" } else { video_format(ext, raw) }
+    if format.is_empty() {
+        s.unsupported.insert(role.clone(), "unsupported format: $ext; ${descriptor(path, st)}")
+        return
+    }
+    if st.len > DISK_LIMIT || s.disk_bytes + st.len > 1073741824 {
+        s.unsupported.insert(role.clone(), "media snapshot byte limit: ${descriptor(path, st)}")
+        return
+    }
+    let dest = scratch(mut stage, "")?
+    let hash = stream_copy(path, dest, st, s.disk_bytes, s.started) catch {
+        std.sys.IoError { .. } => fail problem("Cannot snapshot $path"),
+        Problem { message } => fail problem(message),
+    }
+    s.disk_bytes += st.len
+    for key in s.disk.keys() {
+        if s.disk.get_view(key) is .Some(other) {
+            if other.hash == hash {
+                remove(dest)
+                dest = other.path.clone()
+                break
+            }
+        }
+    }
+    s.disk.insert(role.clone(), DiskMedia { path: dest, hash, format, size: st.len })
+}
+
+priv fn is_background(role: str) -> bool { role.starts_with("backgrounds/") || role == "current.background" }
+
+priv fn capture(plan: Plan, mut stage: Stage) -> Snapshot
+    needs { std.sys.Fs, std.sys.Clock, Native } fails { Problem } {
+    let s = Snapshot { theme: leaf(plan.root), ignored: plan.ignored.clone(), started: now_ms() }
+    for input in plan.inputs {
+        check_cancel()?
+        s.paths.insert(input.role.clone(), input.path.clone())
+        if info(input.path).is_none() { continue }
+        let resolved = canonical(input.path)?
+        if input.confined && !beneath(resolved, plan.root) {
+            if !input.background { fail problem("Input symlink escapes theme root: ${input.path}") }
+            s.unsupported.insert(input.role.clone(), "symlink resolves outside the theme; not read")
+            continue
+        }
+        if input.background {
+            save_background(mut s, input.role, resolved, mut stage)?
+            if s.files.contains(input.role) { s.paths.insert(input.role.clone(), resolved.clone()) }
+        } else { save_in_memory(mut s, input.role, resolved, false)? }
+    }
+    if s.texts.lookup("theme.name") is .Some(name) { s.theme = name.trim() }
+    if plan.escaped { s.unsupported.insert("backgrounds/", "backgrounds directory resolves outside the theme; not read") }
+    for role in plan.extra { s.unsupported.insert(role.clone(), "not sampled: more than 32 wallpapers in the set") }
+    s.fingerprint = fingerprint(s, plan.thumbnail)
+    s
+}

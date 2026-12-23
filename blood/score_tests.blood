@@ -1,0 +1,92 @@
+namespace report
+
+priv fn example_report(measured: bool) -> Report {
+    let r = Report { theme: "demo", theme_path: "/test", input_fingerprint: "sample", audit_timestamp: 0 }
+    for row in registry() {
+        let f = finding(row)
+        if measured { assess_boolean(mut f, true, .Null) }
+        r.findings.push(move f)
+    }
+    score(mut r)
+    r
+}
+
+test "grade boundaries include the lower endpoint and honor the foundation cap" {
+    assert grade(59.9999, true) == "F"
+    assert grade(60.0, false) == "D"
+    assert grade(69.9999, false) == "D"
+    assert grade(70.0, false) == "C"
+    assert grade(80.0, false) == "B"
+    assert grade(90.0, false) == "A"
+    assert grade(99.9, true) == "D"
+}
+
+test "22 checks fill all category budgets, and a blocking failure caps the letter" {
+    let r = example_report(true)
+    assert r.findings.len() == 22 && r.categories.len() == 5
+    let sum = 0.0
+    for c in r.categories {
+        assert c.assessed == c.weight && c.lost == 0.0
+        sum += c.assessed
+    }
+    assert sum == 100.0 && r.score.get()? == 100.0 && consistent(r)
+    assess_boolean(mut r.findings[0], false, .Null)
+    score(mut r)
+    assert r.grade.clone().get()? == "D" && r.score.get()? == 96.0
+    assert r.cap_reasons.len() == 1 && r.cap_reasons[0] == "validity.palette"
+    assert consistent(r)
+}
+
+test "missing or suppressed evidence never silently becomes a failure or a pass" {
+    let blank = example_report(false)
+    assert blank.grade.is_none() && blank.score.is_none() && blank.state == "not-graded"
+    let r = example_report(true)
+    assess_boolean(mut r.findings[0], false, .Null)
+    r.findings[0].policy_suppressed = true
+    score(mut r)
+    assert r.state == "provisional" && r.grade.clone().get()? == "A"
+    assert r.categories[0].assessed == 16.0 && r.categories[0].expected == 20.0
+    assert r.categories[0].lost == 0.0 && r.cap_reasons.is_empty()
+    r.findings[0].policy_suppressed = false
+    r.findings[0].assessment_status = "not-applicable"
+    r.findings[0].severity = "unassessed"
+    score(mut r)
+    assert r.state == "ready" && r.categories[0].expected == 16.0
+}
+
+test "contrast thresholds use the original value and half deductions" {
+    let f = finding(registry()[4])
+    metric(mut f, 2.999999999, 4.5, 3.0, .Null)
+    assert f.severity == "failure" && f.points_lost == 5.0
+    metric(mut f, 3.0, 4.5, 3.0, .Null)
+    assert f.severity == "caution" && f.points_lost == 2.5
+    metric(mut f, 4.5, 4.5, 3.0, .Null)
+    assert f.severity == "pass" && f.points_lost == 0.0
+}
+
+test "cache validation catches tampering even when the JSON parses" {
+    let r = example_report(true)
+    r.grade = .Some("B")
+    assert !consistent(r)
+    score(mut r)
+    r.findings[1].points_lost = -1.0
+    assert !consistent(r)
+    r.findings[1].points_lost = 0.0
+    r.findings[1].scored = false
+    assert !consistent(r)
+    r.findings[1] = r.findings[0].clone()
+    assert !consistent(r)
+}
+
+test "agent requests select measured problems and limitations independently" {
+    let r = example_report(true)
+    assess_boolean(mut r.findings[3], false, .Null)
+    r.findings[15].policy_suppressed = true
+    let fix = selected(r, "fix", .None)?
+    let measure = selected(r, "measure", .None)?
+    assert fix.len() == 1 && fix[0] == 3
+    assert measure.len() == 1 && measure[0] == 15
+    assert selected(r, "review", .None)?.len() == 22
+    assert selected(r, "explain", .None)?.len() == 2
+    assert !safe_name("../escape", 64) && !safe_name("bad\nname", 64)
+}

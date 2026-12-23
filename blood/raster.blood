@@ -1,0 +1,129 @@
+namespace report
+
+// Sniff before sending an immutable copy to the decoder. A partial header is
+// sufficient for discovery but never substitutes for validating the raster.
+priv fn image_kind(b: [u8]) -> i32 {
+    if b.len >= 8 && std.bytes.load_u32_be(b, 0) == 0x89504e47 && std.bytes.load_u32_be(b, 4) == 0x0d0a1a0a { return 1 }
+    if b.len >= 3 && b[0] == 255 && b[1] == 216 && b[2] == 255 { return 2 }
+    if b.len >= 12 && std.bytes.eq(b[0..4], "RIFF") && std.bytes.eq(b[8..12], "WEBP") { return 3 }
+    if b.len >= 2 && std.bytes.eq(b[0..2], "BM") { return 4 }
+    if b.len >= 4 {
+        let prefix = std.bytes.load_u32_be(b, 0)
+        if prefix == 0x49492a00 || prefix == 0x4d4d002a || prefix == 0x47494638
+            || prefix == 0x716f6966 || prefix == 0x00000100 { return 4 }
+    }
+    0
+}
+
+priv fn short_at(b: [u8], p: u64, little: bool) -> u64 {
+    if little { b[p].to_u64() | (b[p + 1].to_u64() << 8) }
+    else { (b[p].to_u64() << 8) | b[p + 1].to_u64() }
+}
+
+// Only IFD0's inline SHORT orientation is relevant. Do not follow pointers
+// to subdirectories, maker notes, embedded thumbnails or external data.
+priv fn exif_orientation(raw: [u8]) -> u8 {
+    let start: u64 = if raw.len >= 6 && std.bytes.eq(raw[0..6], "Exif\0\0") { 6 } else { 0 }
+    let b = raw[start..raw.len]
+    if b.len < 8 { return 1 }
+    let little = std.bytes.eq(b[0..2], "II")
+    if (!little && !std.bytes.eq(b[0..2], "MM")) || short_at(b, 2, little) != 42 { return 1 }
+    let dir = if little { std.bytes.load_u32_le(b, 4).to_u64() } else { std.bytes.load_u32_be(b, 4).to_u64() }
+    if dir < 8 || dir + 2 > b.len { return 1 }
+    for i in 0..short_at(b, dir, little) {
+        let pos = dir + 2 + 12 * i
+        if pos + 12 > b.len { break }
+        if short_at(b, pos, little) != 274 || short_at(b, pos + 2, little) != 3 { continue }
+        if short_at(b, pos + 4, little) != (if little { 1u64 } else { 0u64 })
+            || short_at(b, pos + 6, little) != (if little { 0u64 } else { 1u64 }) { continue }
+        let v = short_at(b, pos + 8, little)
+        if v >= 1 && v <= 8 { return v.to_u8() }
+    }
+    1
+}
+
+priv fn jpeg_orientation(b: [u8]) -> u8 fails { Problem } {
+    let pos: u64 = 2
+    let orientation: u8 = 1
+    while pos + 2 <= b.len && b[pos] == 255 {
+        while pos < b.len && b[pos] == 255 { pos += 1 }
+        if pos >= b.len { break }
+        let marker = b[pos]
+        pos += 1
+        if marker == 218 || marker == 217 { break }
+        if marker == 1 || (marker >= 208 && marker <= 216) { continue }
+        if pos + 2 > b.len { break }
+        let n = short_at(b, pos, false)
+        if n < 2 || pos + n > b.len { fail problem("invalid-image: truncated JPEG segment") }
+        let payload = b[pos + 2..pos + n]
+        if marker == 226 && payload.len >= 12 && std.bytes.eq(payload[0..12], "ICC_PROFILE\0") {
+            fail problem(PROFILED.clone())
+        }
+        if marker == 225 && payload.len >= 6 && std.bytes.eq(payload[0..6], "Exif\0\0") {
+            orientation = exif_orientation(payload)
+        }
+        pos += n
+    }
+    orientation
+}
+
+priv fn webp_orientation(b: [u8]) -> u8 fails { Problem } {
+    let pos: u64 = 12
+    let orientation: u8 = 1
+    while pos + 8 <= b.len {
+        let kind = b[pos..pos + 4]
+        let n = std.bytes.load_u32_le(b, pos + 4).to_u64()
+        let end = pos + 8 + n
+        if end > b.len { fail problem("invalid-image: truncated WebP chunk") }
+        let extended = std.bytes.eq(kind, "VP8X") && n >= 1
+        if std.bytes.eq(kind, "ANIM") || (extended && (b[pos + 8] & 2) != 0) {
+            fail problem("unsupported-image: animated WebP")
+        }
+        if std.bytes.eq(kind, "ICCP") || (extended && (b[pos + 8] & 32) != 0) { fail problem(PROFILED.clone()) }
+        if std.bytes.eq(kind, "EXIF") { orientation = exif_orientation(b[pos + 8..end]) }
+        pos = end + n % 2
+    }
+    orientation
+}
+
+// The logical 160x90 thumbnail is a nearest-neighbor cover crop. Invert the
+// crop and EXIF transform for just the 64 grid centers. Even an extremely
+// narrow source needs no large intermediate rotated or scaled allocation.
+priv fn sample_axis(index: u64, target: u64, size: u64, resized: u64) -> u64 {
+    let pixel = (2 * index + 1) * target / 16 + (resized - target) / 2
+    let ratio = size.to_u32().to_f32() / resized.to_u32().to_f32()
+    let point = (pixel.to_u32().to_f32() + 0.5f32) * ratio
+    point.to_f64().floor().min((size - 1).to_f64()).to_u64()
+}
+
+priv fn raster_grid(raw: [u8], w: u64, h: u64, orientation: u8) -> Vec<Color> fails { Problem } {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || raw.len != w * h * 4 { fail problem("invalid-image: invalid raster dimensions") }
+    let swapped = orientation >= 5
+    let width = if swapped { h } else { w }
+    let height = if swapped { w } else { h }
+    let scale = (160.0 / width.to_f64()).max(90.0 / height.to_f64())
+    let wide = (width.to_f64() * scale).round().to_u64()
+    let tall = (height.to_f64() * scale).round().to_u64()
+    let colors: Vec<Color> = []
+    for row in 0..8u64 {
+        let y = sample_axis(row, 90, height, tall)
+        for column in 0..8u64 {
+            let x = sample_axis(column, 160, width, wide)
+            let sx = if swapped { y } else { x }
+            let sy = if swapped { x } else { y }
+            if orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8 { sx = w - 1 - sx }
+            if orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7 { sy = h - 1 - sy }
+            let offset = (sy * w + sx) * 4
+            if raw[offset + 3] != 255 { fail problem("unsupported-image: sampled image transparency") }
+            colors.push(rgb(raw[offset], raw[offset + 1], raw[offset + 2]))
+        }
+    }
+    colors
+}
+
+priv fn raster(bytes: [u8]) -> image.Image fails { image.Error, Problem } {
+    let caps = image.Caps { max_pixels: 32000000 }
+    let header = image.inspect(bytes, caps)?
+    if header.w > 8192 || header.h > 8192 { fail problem("image pixel limit") }
+    image.decode(bytes, caps)?
+}

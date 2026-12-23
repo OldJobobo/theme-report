@@ -1,0 +1,88 @@
+namespace report
+
+priv fn padded(s: str, width: u64, right: bool) -> str {
+    let n = s.char_count()
+    if n >= width { return s.clone() }
+    let spaces = std.text.repeat(" ", width - n)
+    if right { "$spaces$s" } else { "$s$spaces" }
+}
+
+priv fn list_rules() -> str {
+    let out = ""
+    for row in registry() {
+        let name = padded(row.id, 34, false)
+        let cat = padded(row.category, 12, false)
+        let points = padded(decimal(row.budget), 2, true)
+        out.push("$name $cat $points points")
+        if row.required { out.push(" · mandatory · blocking") }
+        out.push("\n")
+    }
+    let advisory_ids: Vec<str> = ["advisory.lua-syntax", "advisory.user-shell"]
+    for id in advisory_ids { out.push("${padded(id, 34, false)} validity      0 points · advisory\n") }
+    out
+}
+
+priv fn explain(id: str) -> str {
+    if id == "advisory.lua-syntax" {
+        return "advisory.lua-syntax\n\nCategory: validity\nBudget: 0 points (advisory)\n\nNo dialect-matched non-executing validator is bundled. Theme Lua is never executed for an audit. Validate separately with a trusted validator matching the installed dialect.\n"
+    }
+    if id == "advisory.user-shell" {
+        return "advisory.user-shell\n\nCategory: validity\nBudget: 0 points (advisory)\n\nInvalid values in your machine-level ~/.config/omarchy/shell.toml. They are reported but never counted against the theme; checks that depend on them stay unassessed.\n"
+    }
+    for row in registry() {
+        if row.id != id { continue }
+        let out = "$id\n\nCategory: ${row.category}\nBudget: ${decimal(row.budget)} points\nMandatory: ${row.required}\nBlocking: ${row.required}\n"
+        let policy = rule_text(id)
+        if !policy.is_empty() { out.push("\nRule | Budget | Pass | Caution | Failure / incomplete\n$policy\n") }
+        out.push("\nCaution loses half the budget; failure loses its full budget. Unsupported inputs are unassessed, never a pass. See the bundled rules/v1.md for applicability and ownership.\n")
+        return out
+    }
+    ""
+}
+
+priv fn runtime_line(label: str, ok: bool) -> str {
+    let state = if ok { "verified" } else { "paused" }
+    "  ${padded(label, 36, false)} $state\n"
+}
+
+priv fn runtime_status(root: str) -> str needs { std.sys.Fs } {
+    let files = runtime_files(root)
+    let c = evaluate(files)
+    let state = if c.status == "reviewed" { "reviewed (exact runtime files)" }
+        else if c.status == "compatible" && c.resets_palette { "compatible (Omarchy 4.6 palette loader and defaults)" }
+        else if c.status == "compatible" { "compatible (unrelated runtime changes only)" }
+        else if c.status == "partial" { "partial (some checks paused)" }
+        else { "unsupported (checks paused)" }
+    let out = "Omarchy runtime: ${display(root)}\nStatus: $state\n\n"
+    out.push(runtime_line("Palette loading and core colors", c.palette))
+    out.push(runtime_line("Terminal selection fallbacks", c.selection))
+    out.push(runtime_line("Shell surfaces and control states", c.shell))
+    if !c.unverified.is_empty() {
+        let changes = std.text.join(c.unverified, ", ")
+        out.push("\nUnreviewed changes: $changes\n")
+    }
+    out.push("\nExtract hashes:\n")
+    for b in behaviors() { out.push("  ${padded(b.name, 20, false)} ${behavior_hash(b, files)}\n") }
+    out
+}
+
+priv fn human_report(r: Report) -> str {
+    let grade = r.grade.clone() ?? "Not graded"
+    let out = "${display(r.theme)} · $grade\n"
+    if r.state == "provisional" { out.push("Provisional · some contexts could not be checked\n") }
+    out.push("${display(r.summary)}\n\n")
+    for c in r.categories {
+        let limited = if c.state == "limited" { " · Limited" } else { "" }
+        let letter = c.grade.clone() ?? "Not checked"
+        out.push("  ${padded(c.id, 12, false)} ${padded(letter, 11, true)}$limited · ${display(c.summary)}\n")
+    }
+    out.push("\n")
+    for f in r.findings {
+        if f.severity == "pass" { continue }
+        out.push("  ${f.severity} · ${f.rule_id}\n    ${display(f.summary)}\n")
+        if prop(f.evidence, "reason").as_str() is .Some(why) { out.push("    ${display(why)}\n") }
+    }
+    for why in r.cap_reasons { out.push("  Grade capped: ${display(why)}\n") }
+    out.push("\nRead-only · rules ${r.ruleset_version} · profile ${r.profile}\n")
+    out
+}

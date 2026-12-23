@@ -1,0 +1,154 @@
+namespace report
+
+@derive(std.Json)
+priv struct Sidecar {
+    @std.Json(rename_all: "camelCase") manifest: str,
+    input_fingerprint: str,
+}
+
+// Never trust a letter in a saved file without checking the complete ruleset,
+// its budgets and a fresh calculation of the derived fields.
+priv fn consistent(r: Report) -> bool {
+    let rows = registry()
+    let seen: Set<str> = Set.new()
+    for f in r.findings {
+        let matched = for row in rows {
+            if row.id != f.rule_id { continue }
+            if !seen.insert(row.id.clone()) || !f.scored || row.category != f.category
+                || row.budget != f.budget || row.required != f.mandatory || row.required != f.blocking
+                || !(f.points_lost >= 0.0 && f.points_lost <= f.assessed_budget && f.assessed_budget <= f.budget) {
+                return false
+            }
+            break true
+        } else { false }
+        if f.scored && !matched { return false }
+    }
+    if seen.len() != rows.len() { return false }
+    let check = r.clone()
+    score(mut check)
+    r.summary == check.summary && r.state == check.state
+        && std.json.encode(r.score) == std.json.encode(check.score)
+        && std.json.encode(r.grade) == std.json.encode(check.grade)
+        && std.json.encode(r.categories) == std.json.encode(check.categories)
+        && std.json.encode(r.cap_reasons) == std.json.encode(check.cap_reasons)
+}
+
+priv fn cached(cfg: Config, fingerprint: str) -> Option<Report> needs { std.sys.Fs } {
+    let raw = read_text(join(cfg.cache, "current.json"), REPORT_LIMIT) ?? ""
+    if raw.is_empty() { return .None }
+    let r = std.json.decode<Report>(raw) catch { std.json.Bad { .. } => { return .None } }
+    if r.schema_version != 2 || r.analyzer_version != VERSION || r.ruleset_version != RULESET
+        || r.target != "current" || r.profile != PROFILE || r.theme_path != cfg.theme
+        || r.input_fingerprint != fingerprint || !consistent(r) { return .None }
+    // An updated behavior allowlist can unpause checks on unchanged inputs.
+    // Revisit paused reports without making healthy cache hits read QML.
+    let .Some(saved) = r.runtime_contract.clone() else { return .None }
+    let status = string_prop(saved, "status")
+    if status == "unsupported" || status == "partial" {
+        let now = evaluate(runtime_files(cfg.omarchy))
+        if status != now.status || prop(saved, "unverified").encode() != std.json.encode(now.unverified) { return .None }
+    }
+    .Some(r)
+}
+
+priv fn fast_report(cfg: Config, manifest: str) -> Option<Report> needs { std.sys.Fs } {
+    let raw = read_text(join(cfg.cache, "current.manifest"), 65536) ?? ""
+    let sidecar = std.json.decode<Sidecar>(raw) catch { std.json.Bad { .. } => { return .None } }
+    if sidecar.manifest != manifest { return .None }
+    cached(cfg, sidecar.input_fingerprint)
+}
+
+priv fn record(cache: str, manifest: str, r: Report) needs { std.sys.Fs } fails { Problem } {
+    let data = Sidecar { manifest: manifest.clone(), input_fingerprint: r.input_fingerprint.clone() }
+    atomic_write(cache, "current.manifest", std.json.encode(data), false)?
+}
+
+priv fn sweep(cache: str) needs { Native, std.sys.Fs, std.sys.Clock } {
+    let names = entries(cache) ?? []
+    let now = std.sys.Clock.wall().ns
+    for name in names {
+        if !name.starts_with("run-") && !name.starts_with(".tmp") { continue }
+        let path = join(cache, name)
+        let .Some(st) = link_info(path) else { continue }
+        if name.starts_with("run-") && st.kind is .Dir {
+            let pid = std.num.parse_i32(name[4..name.len()]) ?? 0
+            if pid > 0 && pid.to_u32() != std.os.current_pid() && !process_alive(pid) {
+                std.sys.Fs.remove_tree(path) ?? ()
+            }
+        } else if name.starts_with(".tmp") && st.kind is .File && st.modified.ns < now - 120000000000 {
+            remove(path)
+        }
+    }
+}
+
+priv fn cache_lock(cache: str) -> std.os.Fd from {} needs { std.sys.Fs, std.sys.Clock, Native } fails { Problem } {
+    prepare(cache)?
+    let path = std.path.OsPath.from_str(join(cache, "current.lock"))
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 384) catch {
+        std.sys.IoError { .. } => fail problem("Cannot open current.lock")
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail problem("Cannot inspect current.lock") }
+    if !(st.kind is .File) { fail problem("Cache lock is not a regular file") }
+    let start = now_ms()
+    loop {
+        check_cancel()?
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if now_ms() - start >= 35000 { fail problem("Another audit is still running; lock deadline exceeded") }
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue
+            },
+            std.sys.IoError { .. } => fail problem("Cannot lock current.lock"),
+        }
+        break
+    }
+    fd
+}
+
+priv fn audit_locked(cfg: Config, force: bool) -> Report
+    needs { Native, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    sweep(cfg.cache)
+    let stage = Stage { cache: cfg.cache.clone() }
+    defer cleanup(stage)
+    for attempt in 0..3u64 {
+        check_cancel()?
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(if attempt == 1 { 150 } else { 450 })) }
+        let plan = discover(cfg)?
+        if cfg.current && !force {
+            if fast_report(cfg, plan.manifest) is .Some(r) { return r }
+        }
+        let s = capture(plan, mut stage)?
+        if discover(cfg)?.manifest != plan.manifest { continue }
+        if cfg.current && !force {
+            if cached(cfg, s.fingerprint) is .Some(r) {
+                if r.theme == s.theme {
+                    record(cfg.cache, plan.manifest, r)?
+                    return r
+                }
+            }
+        }
+        let report = analyze(s, cfg, plan.thumbnail, mut stage)
+        check_cancel()?
+        if discover(cfg)?.manifest != plan.manifest { continue }
+        if cfg.current {
+            let body = std.json.encode_pretty(report)
+            body.push("\n")
+            atomic_write(cfg.cache, "current.json", body, true)?
+            record(cfg.cache, plan.manifest, report)?
+        }
+        return report
+    }
+    fail problem("unstable-input: theme changed during capture or audit; previous report retained")
+}
+
+priv fn audit(cfg: Config, force: bool) -> Report needs { Native, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let previous = block_cancel()?
+    defer restore_signals(previous)
+    if cfg.current {
+        let lock = cache_lock(cfg.cache)?
+        defer std.sys.Fs.close_quiet(move lock)
+        return audit_locked(cfg, force)?
+    }
+    audit_locked(cfg, force)?
+}

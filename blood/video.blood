@@ -1,0 +1,95 @@
+namespace report
+
+priv fn local_input(mut command: Vec<str>, kind: str) {
+    command.append_move(["-protocol_whitelist", "file,pipe", "-f", kind.clone()])
+    if kind == "mov" { command.append_move(["-enable_drefs", "0", "-use_absolute_path", "0"]) }
+}
+
+priv fn frame_rate(raw: str) -> f64 fails { Problem } {
+    let parts = raw.splitn("/", 2)
+    let rate = 0.0
+    if parts.len() == 2 {
+        let n = numeric(parts[0]) ?? 0.0
+        let d = numeric(parts[1]) ?? 0.0
+        if d != 0.0 { rate = n / d }
+    }
+    if !rate.is_finite() || rate <= 0.0 || rate > 240.0 { fail problem("video frame rate outside bounded model") }
+    rate
+}
+
+priv fn frame(video: DiskMedia, time: f64) -> Vec<Color> needs { Native, std.sys.Clock } fails { Problem } {
+    let timestamp = ""
+    std.text.push_f64_ties_even(mut timestamp, time, 6)
+    let cmd: Vec<str> = ["ffmpeg", "-nostdin", "-v", "error", "-max_alloc", "268435456", "-threads", "1"]
+    local_input(mut cmd, video.format)
+    cmd.append_move([
+        "-ss", timestamp.clone(), "-i", video.path.clone(), "-map", "0:v:0", "-an", "-sn", "-dn",
+        "-frames:v", "1", "-filter_threads", "1", "-vf",
+        "scale=160:90:force_original_aspect_ratio=increase:flags=neighbor,crop=160:90,format=rgb24",
+        "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ])
+    let bytes = run(cmd, 2000, 43200)?
+    if bytes.len() != 43200 { fail problem("video sample frame unavailable at ${timestamp}s") }
+    sample_grid(bytes, 3)?
+}
+
+priv fn sample_video(video: DiskMedia) -> Sampled needs { Native, std.sys.Clock } fails { Problem } {
+    let probe: Vec<str> = ["ffprobe", "-v", "error", "-threads", "1", "-max_alloc", "268435456"]
+    local_input(mut probe, video.format)
+    probe.append_move([
+        "-select_streams", "v:0", "-show_entries",
+        "stream=index,width,height,pix_fmt,color_space,color_transfer,color_primaries,color_range,duration,avg_frame_rate,codec_name:stream_side_data:format=duration",
+        "-of", "json", video.path.clone(),
+    ])
+    let raw = run(probe, 2000, 16384)?
+    let metadata = std.json.Value.parse_bytes(raw) ?? .Null
+    let stream = prop(metadata, "streams").at(0) ?? .Null
+    if stream.is_null() { fail problem("video has no available picture stream") }
+    let .Some(width) = prop(stream, "width").as_u64() else { fail problem("video width unavailable") }
+    let .Some(height) = prop(stream, "height").as_u64() else { fail problem("video height unavailable") }
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 32000000 {
+        fail problem("video dimension/pixel limit")
+    }
+    let allowed: Vec<str> = ["yuv420p", "yuvj420p", "yuv422p", "yuvj422p", "yuv444p", "yuvj444p", "nv12", "rgb24", "bgr24", "gbrp"]
+    let format = string_prop(stream, "pix_fmt")
+    if !allowed.contains(format) {
+        fail problem("video pixel format requires unsupported alpha, bit depth, or color management")
+    }
+    let tags: Vec<str> = ["color_space", "color_transfer", "color_primaries"]
+    let spaces: Vec<str> = ["unknown", "unspecified", "bt709", "gbr", "iec61966-2-1"]
+    for key in tags {
+        if prop(stream, key).as_str() is .Some(value) {
+            if !spaces.contains(value) { fail problem("video color metadata requires unsupported color management: $key=$value") }
+        }
+    }
+    let duration = std.num.parse_f64(string_prop(stream, "duration")) catch {
+        std.Malformed { .. } => std.num.parse_f64(string_prop(prop(metadata, "format"), "duration")) catch {
+            std.Malformed { .. } => fail problem("video duration unavailable")
+        }
+    }
+    if !duration.is_finite() || duration <= 0.0 || duration > 600.0 {
+        fail problem("video duration outside bounded 0–600 second model")
+    }
+    let rate = frame_rate(string_prop(stream, "avg_frame_rate"))?
+    let last = (duration - 1.0 / rate).max(0.0)
+    let times: Vec<f64> = []
+    let colors: Vec<Color> = []
+    let start = now_ms()
+    let fractions: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 0.95]
+    for fraction in fractions {
+        if now_ms() - start > 10000 { fail problem("video sampling deadline exceeded") }
+        let t = (fraction * duration).min(last)
+        if !times.is_empty() && times[times.len() - 1] == t { continue }
+        times.push(t)
+        colors.append_move(frame(video, t)?)
+    }
+    Sampled {
+        colors,
+        evidence: [
+            text("model", VIDEO_MODEL), num("durationSeconds", duration), array("seekTimesSeconds", times),
+            uint("frames", times.len()), uint("samplesPerFrame", 64), uint("width", width), uint("height", height),
+            text("pixelFormat", format), field("colorMetadata", stream), text("contentSha256", video.hash),
+            text("assumption", "Decoded 8-bit SDR RGB channels are modeled as encoded sRGB; temporal samples are representative, not an exhaustive frame minimum."),
+        ],
+    }
+}

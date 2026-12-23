@@ -1,0 +1,201 @@
+namespace report
+
+priv const STRESS_MODEL: str = "application-gray17-v4"
+priv const VIDEO_MODEL: str = "center-crop-160x90-grid8-video5-v2"
+
+priv struct Grid { name: str, colors: Vec<Color> }
+
+priv struct Media {
+    grids: Vec<Grid> = [],
+    errors: Vec<str> = [],
+    unsupported: Vec<str> = [],
+    ignored: Vec<str> = [],
+    selected_missing: bool = false,
+    thumbnails: std.json.Value = .Null,
+    videos: std.json.Value = .Null,
+    roles: Vec<str> = [],
+}
+
+priv fn complete(m: Media) -> bool {
+    !m.selected_missing && !m.grids.is_empty() && m.unsupported.is_empty() && m.errors.is_empty()
+}
+
+priv fn media_validity(mut f: Finding, m: Media) {
+    f.summary = "Wallpaper media parses and sampled frames decode"
+    f.rule_version = 4
+    f.method = "bounded-media-decode"
+    let data: Vec<Entry> = []
+    let bad = m.selected_missing || !m.errors.is_empty()
+    if bad {
+        data.push(flag("missingCurrent", m.selected_missing))
+        data.push(array("errors", m.errors))
+    } else {
+        if complete(m) {
+            data.push(uint("decoded", m.grids.len()))
+        } else {
+            data.push(text("reason", "no supported background context or bounded decoding incomplete"))
+            data.push(array("unsupported", m.unsupported))
+        }
+        data.push(field("videos", m.videos.clone()))
+        data.push(field("thumbnails", m.thumbnails.clone()))
+    }
+    if !m.ignored.is_empty() { data.push(array("ignored", m.ignored)) }
+    if bad || complete(m) { assess_boolean(mut f, !bad, obj(data)) }
+    else { f.evidence = obj(data) }
+    for name in m.roles { f.sources.push(source(name, "", "")) }
+}
+
+priv fn stress_grid() -> Grid {
+    let samples: Vec<Color> = []
+    for i in 0..=16u64 { samples.push(gray(i.to_f64() / 16.0)) }
+    Grid { name: STRESS_MODEL, colors: samples }
+}
+
+priv fn popup_surfaces(sh: Shell, p: Palette, bg: Color) -> Vec<Color> fails { NotFound } {
+    let base = paint(sh, "popups.background", bg, p)?
+    let a = alpha(sh, "popups.background-alpha", 1.0)?
+    if a == 1.0 { return [base] }
+    let surfaces: Vec<Color> = []
+    for under in stress_grid().colors { surfaces.push(over(base, a, under)) }
+    surfaces
+}
+
+priv struct Pair {
+    ratio: f64 = std.f64.INFINITY,
+    name: str = "",
+    surface: Color,
+    ink: Color,
+}
+
+// Resolve tokens once per surface. Compare unrounded composites in sample order,
+// retaining the first matching wallpaper on a tie.
+priv fn worst_pair(sh: Shell, p: Palette, section: str, selected: bool, grids: Vec<Grid>) -> Pair fails { NotFound } {
+    let bg = p.colors.get("background")?
+    let fg = p.colors.get("foreground")?
+    let base = paint(sh, "${section}.background", bg, p)?
+    let a = alpha(sh, "${section}.background-alpha", default_alpha(section))?
+    let ink = if selected { paint(sh, "${section}.selected-text", p.colors.get("accent")?, p)? }
+        else { paint(sh, "${section}.text", fg, p)? }
+    let launcher = section == "launcher"
+    let scrim = if launcher { paint(sh, "launcher.scrim", bg, p)? } else { bg }
+    let dim = if launcher { alpha(sh, "launcher.scrim-alpha", 0.5)? } else { 0.0 }
+    let fill = if selected { paint(sh, "${section}.selected-background", fg, p)? } else { fg }
+    let amount = if selected { alpha(sh, "${section}.selected-background-alpha", 0.08)? } else { 0.0 }
+    let worst = Pair { surface: bg, ink }
+    for grid in grids {
+        for wall in grid.colors {
+            let under = if launcher { over(scrim, dim, wall) } else { wall }
+            let surface = over(base, a, under)
+            if selected { surface = over(fill, amount, surface) }
+            let ratio = contrast(ink, surface)
+            if ratio < worst.ratio {
+                worst.ratio = ratio
+                worst.surface = surface
+                worst.name = grid.name.clone()
+            }
+        }
+    }
+    if !worst.ratio.is_finite() { fail NotFound {} }
+    worst
+}
+
+priv fn surface_sources(mut f: Finding, section: str, selected: bool) {
+    let keys: Vec<str> = ["background", "background-alpha", if selected { "selected-text" } else { "text" }]
+    if selected {
+        keys.push("selected-background")
+        keys.push("selected-background-alpha")
+    }
+    for key in keys { f.sources.push(source("shell.toml", section, key)) }
+}
+
+priv fn check_readability(mut f: Finding, sh: Shell, p: Palette, m: Media, bg: Color, fg: Color) fails { NotFound } {
+    let parts = f.rule_id.split(".")
+    let section = parts[1].clone()
+    let selected = parts.len() == 3
+    let lock = section == "lock"
+    f.summary = "$section text contrast"
+    surface_sources(mut f, section, selected)
+    let a = alpha(sh, "${section}.background-alpha", default_alpha(section))?
+    if a == 1.0 {
+        let surface = paint(sh, "${section}.background", bg, p)?
+        if selected {
+            let fill = paint(sh, "${section}.selected-background", fg, p)?
+            let amount = alpha(sh, "${section}.selected-background-alpha", 0.08)?
+            surface = over(fill, amount, surface)
+        }
+        let key = if selected { "selected-text" } else { "text" }
+        let fallback = if selected { p.colors.get("accent") ?? fg } else { fg }
+        let ink = paint(sh, "${section}.$key", fallback, p)?
+        contrast_finding(mut f, ink, surface, 4.5, section, key)
+        return
+    }
+    if lock {
+        f.evidence = obj([
+            text("reason", "The lock is wallpaper-backed, but its media or colors could not be completely sampled."),
+            text("context", "wallpaper-backed"),
+        ])
+        f.remediation = "Inspect wallpaper decoding and the lock color settings; no live screen capture is needed."
+        if !complete(m) { return }
+        let w = worst_pair(sh, p, section, false, m.grids)?
+        modeled(mut f, 3)
+        f.sources.push(source(w.name, "", ""))
+        metric(mut f, w.ratio, 4.5, 3.0, obj([
+            num("contrast", w.ratio), num("required", 4.5), text("background", w.name),
+            text("effectiveBackground", hex(w.surface)), text("foreground", hex(w.ink)),
+            text("context", "wallpaper-backed"), text("sampleModel", VIDEO_MODEL),
+            text("excludes", "native blur, lock video dimming, monitor transforms"),
+        ]))
+        if f.points_lost > 0.0 {
+            f.remediation = "Increase [lock] background-alpha or change lock text/background colors to reach 4.5:1 over the sampled wallpaper frames."
+        }
+    } else {
+        f.evidence = obj([
+            text("reason", "The $section is translucent over application content. Its background varies with the windows beneath it."),
+            text("context", "application-backed"),
+        ])
+        f.remediation = "Check this surface over light and dark windows. Increasing background-alpha makes its text contrast less dependent on those windows."
+        let w = worst_pair(sh, p, section, selected, [stress_grid()])?
+        modeled(mut f, 4)
+        metric(mut f, w.ratio, 4.5, 3.0, obj([
+            num("contrast", w.ratio), num("required", 4.5), text("effectiveBackground", hex(w.surface)),
+            text("foreground", hex(w.ink)), text("backgroundModel", STRESS_MODEL), uint("backgroundSamples", 17),
+            text("scope", "text contrast over reference dark-to-light application backgrounds, not captured live windows"),
+        ]))
+        if f.points_lost > 0.0 {
+            f.remediation = "Increase this surface's background-alpha or adjust its text/background colors to reach 4.5:1 across the reference background scenarios."
+        }
+    }
+}
+
+priv fn check_wallpaper(mut f: Finding, sh: Shell, p: Palette, m: Media, previous: Vec<Finding>) fails { NotFound } {
+    let selected = f.rule_id == "wallpaper.launcher-model"
+    let section = if selected { "launcher" } else { "lock" }
+    f.summary = "$section text under the fixed wallpaper stress model"
+    modeled(mut f, 3)
+    surface_sources(mut f, section, selected)
+    if selected {
+        f.sources.push(source("shell.toml", section, "scrim"))
+        f.sources.push(source("shell.toml", section, "scrim-alpha"))
+    }
+    f.evidence = reason("Wallpaper media could not be completely sampled, or the surface colors could not be resolved.")
+    if !complete(m) { return }
+    let w = worst_pair(sh, p, section, selected, m.grids)?
+    let reference = if selected { "readability.launcher.selected" } else { "readability.lock" }
+    let charged = false
+    for prior in previous {
+        if prior.rule_id == reference && prior.assessed_budget > 0.0 && prior.points_lost > 0.0 { charged = true }
+    }
+    f.sources.push(source(w.name, "", ""))
+    let scope = if selected { "launcher-over-wallpaper stress scenario, not live application-backed contrast" }
+        else { "sampled wallpaper-backed lock" }
+    metric(mut f, if charged { 4.5 } else { w.ratio }, 4.5, 3.0, obj([
+        num("contrast", w.ratio), num("required", 4.5), text("background", w.name),
+        text("effectiveBackground", hex(w.surface)), text("foreground", hex(w.ink)),
+        text("sampleModel", VIDEO_MODEL), field("videoSamples", m.videos.clone()),
+        flag("referenceDefectOwnedByReadability", charged), text("scope", scope),
+        text("excludes", "blur, application content, monitor transforms"),
+    ]))
+    if f.points_lost > 0.0 {
+        f.remediation = "Increase [$section] background-alpha or adjust its text/background colors to reach 4.5:1 in the sampled wallpaper scenario."
+    }
+}

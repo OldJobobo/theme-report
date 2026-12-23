@@ -1,0 +1,39 @@
+namespace report
+
+// Variable-shape evidence is the one part of the report without a fixed schema.
+priv struct Entry { key: str, value: std.json.Value }
+
+priv fn field(move key: str, move value: std.json.Value) -> Entry { Entry { key, value } }
+priv fn text(move key: str, value: str) -> Entry { field(key, .Str { value: value.clone() }) }
+priv fn num(move key: str, n: f64) -> Entry { field(key, std.json.Value.from_f64(n)) }
+priv fn uint(move key: str, n: u64) -> Entry { field(key, std.json.Value.from_u64(n)) }
+priv fn flag(move key: str, v: bool) -> Entry { field(key, .Bool { value: v }) }
+priv fn array<T: std.Json>(move key: str, values: Vec<T>) -> Entry {
+    field(key, std.json.Value.parse(std.json.encode(values)) ?? .Null)
+}
+
+priv fn obj(entries: Vec<Entry>) -> std.json.Value {
+    let out = std.json.object()
+    for entry in entries { out.push(entry.key, entry.value) }
+    out.finish()
+}
+
+priv fn reason(why: str) -> std.json.Value { obj([text("reason", why)]) }
+
+priv fn prop(v: std.json.Value, name: str) -> std.json.Value {
+    v.get(name) ?? .Null
+}
+
+priv fn string_prop(v: std.json.Value, name: str) -> str {
+    prop(v, name).as_str() ?? ""
+}
+
+priv fn number_prop(v: std.json.Value, name: str) -> Option<f64> {
+    prop(v, name).as_f64()
+}
+
+priv fn sorted_keys<T>(m: Map<str, T>) -> Vec<str> {
+    let keys = m.keys()
+    keys.sort()
+    keys
+}

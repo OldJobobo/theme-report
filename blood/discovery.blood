@@ -1,0 +1,157 @@
+namespace report
+
+priv struct Input {
+    role: str,
+    path: str,
+    background: bool = false,
+    confined: bool = false,
+}
+
+priv struct Plan {
+    root: str,
+    inputs: Vec<Input> = [],
+    ignored: Vec<str> = [],
+    extra: Vec<str> = [],
+    escaped: bool = false,
+    thumbnail: str,
+    manifest: str = "",
+}
+
+priv fn runtime_inputs(root: str) -> Vec<Input> needs { std.sys.Fs } {
+    let color_path = join(root, "shell/Commons/ShellColor.qml")
+    if info(color_path).is_none() { color_path = join(root, "shell/Commons/Color.qml") }
+    [
+        Input { role: "runtime.color", path: color_path },
+        Input { role: "runtime.style", path: join(root, "shell/Commons/Style.qml") },
+        Input { role: "runtime.template", path: join(root, "default/themed/shell.toml.tpl") },
+        Input { role: "runtime.geometry", path: join(root, "shell/Commons/BorderGeometry.js") },
+        Input { role: "runtime.palette-fallbacks", path: join(root, "bin/omarchy-theme-color") },
+    ]
+}
+
+priv fn runtime_files(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let files: Map<str, str> = Map.new()
+    for input in runtime_inputs(root) {
+        let path = canonical(input.path) ?? ""
+        if path.is_empty() { continue }
+        let src = try { Option.Some(read_text(path, TEXT_LIMIT)?) } catch { Problem { .. } => .None }
+        if src is .Some(s) { files.insert(input.role.clone(), s) }
+    }
+    files
+}
+
+priv fn extension(path: str) -> str { (std.path.extension(path) ?? "").lower() }
+
+priv fn image_ext(ext: str) -> bool {
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp"
+}
+
+priv fn video_format(ext: str, bytes: [u8]) -> str {
+    if ext == "mp4" || ext == "mov" || ext == "m4v" { return "mov" }
+    if ext == "webm" || ext == "mkv" { return "matroska" }
+    if ext == "avi" { return "avi" }
+    if bytes.len >= 4 && std.bytes.load_u32_be(bytes, 0) == 0x1a45dfa3 { return "matroska" }
+    if bytes.len >= 8 && std.bytes.eq(bytes[4..8], "ftyp") { return "mov" }
+    ""
+}
+
+priv fn is_media(path: str, root: str) -> bool needs { std.sys.Fs } {
+    let ext = extension(path)
+    let other: Vec<str> = ["gif", "bmp", "avif", "heic", "heif", "tif", "tiff", "jxl", "svg"]
+    if image_ext(ext) || other.contains(ext) || !video_format(ext, b"").is_empty() { return true }
+    let target = canonical(path) ?? ""
+    if !beneath(target, root) { return true }
+    let bytes = header(target) ?? std.bytes.Bytes.new()
+    image_kind(bytes) != 0 || !video_format(ext, bytes).is_empty()
+}
+
+priv fn discover_backgrounds(mut plan: Plan) needs { std.sys.Fs } fails { Problem } {
+    let folder = join(plan.root, "backgrounds")
+    if info(folder).is_none() { return }
+    if !beneath(canonical(folder)?, plan.root) {
+        plan.escaped = true
+        return
+    }
+    let n: u64 = 0
+    for name in entries(folder)? {
+        if name.starts_with(".") { continue }
+        let path = join(folder, name)
+        let role = "backgrounds/$name"
+        if info(path) is .Some(st) {
+            if st.kind is .Dir {
+                plan.ignored.push("$role/")
+                continue
+            }
+            if !(st.kind is .File) || !is_media(path, plan.root) {
+                plan.ignored.push(role)
+                continue
+            }
+        }
+        if n >= 32 { plan.extra.push(role) }
+        else { plan.inputs.push(Input { role, path, background: true, confined: true }) }
+        n += 1
+    }
+}
+
+priv fn stat_bytes(mut bytes: Vec<u8>, st: std.sys.Stat) {
+    bytes.push_u64_be(st.len)
+    bytes.push_u64_be((st.modified.ns / 1000000000).to_u64())
+    bytes.push_u64_be((st.modified.ns % 1000000000).to_u64())
+    bytes.push_u64_be((st.changed.ns / 1000000000).to_u64())
+    bytes.push_u64_be((st.changed.ns % 1000000000).to_u64())
+    bytes.push_u64_be(st.inode)
+    bytes.push_u64_be(st.dev)
+}
+
+priv fn metadata_key(plan: Plan, search: Vec<str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes: Vec<u8> = b"manifest-v1\0"
+    bytes.push_str(VERSION)
+    bytes.push_str(plan.root)
+    for input in plan.inputs {
+        bytes.push_str("\0role\0")
+        bytes.push_str(input.role)
+        if link_info(input.path) is .Some(link) { stat_bytes(mut bytes, link) }
+        let st = try { Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(input.path))?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            std.sys.IoError { .. } => fail problem("Cannot inspect ${input.path}"),
+        }
+        if st is .Some(meta) {
+            stat_bytes(mut bytes, meta)
+            bytes.push_str(std.sys.Fs.resolve(input.path) ?? "")
+        } else { bytes.push_str("missing") }
+    }
+    for name in plan.ignored {
+        bytes.push_str("\0listed\0")
+        bytes.push_str(name)
+    }
+    for name in plan.extra {
+        bytes.push_str("\0listed\0")
+        bytes.push_str(name)
+    }
+    bytes.push(if plan.escaped { 1 } else { 0 })
+    let tools: Vec<str> = [plan.thumbnail.clone(), "ffmpeg", "ffprobe"]
+    for tool in tools {
+        bytes.push_str(tool)
+        if find_tool(search, tool) is .Some(path) {
+            if info(path) is .Some(meta) { stat_bytes(mut bytes, meta) }
+        }
+    }
+    digest(bytes)
+}
+
+priv fn discover(cfg: Config) -> Plan needs { std.sys.Fs } fails { Problem } {
+    let root = canonical(cfg.theme) catch { Problem { .. } => fail problem("Theme directory is unavailable") }
+    let plan = Plan { root: root.clone(), thumbnail: thumbnail_tool(cfg.search) }
+    let roles: Vec<str> = ["colors.toml", "shell.toml", "hyprland.lua"]
+    for key in roles { plan.inputs.push(Input { role: key.clone(), path: join(root, key), confined: true }) }
+    if cfg.current {
+        let base = join(cfg.home, ".local/state/omarchy/current")
+        plan.inputs.push(Input { role: "theme.name", path: join(base, "theme.name") })
+        plan.inputs.push(Input { role: "user.shell.toml", path: join(cfg.home, ".config/omarchy/shell.toml") })
+        plan.inputs.push(Input { role: "current.background", path: join(base, "background"), background: true })
+    }
+    discover_backgrounds(mut plan)?
+    if cfg.current { plan.inputs.append_move(runtime_inputs(cfg.omarchy)) }
+    plan.manifest = metadata_key(plan, cfg.search)?
+    plan
+}

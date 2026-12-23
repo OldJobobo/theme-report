@@ -1,0 +1,116 @@
+namespace report
+
+priv fn save_handoff(cfg: Config, r: Report, kind: str, stamp: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = join(cfg.cache, "handoff")
+    prepare(dir)?
+    let name = "$stamp-$kind.json"
+    let contents = std.json.encode_pretty(r)
+    contents.push("\n")
+    atomic_write(dir, name, contents, false)?
+    let files: Vec<str> = []
+    for file in (entries(dir) ?? []) {
+        if !file.ends_with(".json") { continue }
+        let path = join(dir, file)
+        let .Some(meta) = link_info(path) else { continue }
+        if meta.kind is .File { files.push(path) }
+    }
+    if files.len() > 10 {
+        for i in 0..files.len() - 10 { remove(files[i]) }
+    }
+    join(dir, name)
+}
+
+priv fn begin_review(cfg: Config, r: Report, agent: str, now: u64) needs { std.sys.Fs } fails { Problem } {
+    let dir = join(cfg.cache, "reviews")
+    let name = r.theme.clone()
+    let review = join(dir, "$name.md")
+    prepare(dir)?
+    if regular(review) {
+        std.sys.Fs.rename(review, join(dir, "$name.previous.md")) catch {
+            std.sys.IoError { .. } => fail problem("Could not archive the previous review")
+        }
+    }
+    let letter = r.grade.clone() ?? ""
+    let data = obj([
+        text("theme", name), text("inputFingerprint", r.input_fingerprint),
+        field("grade", optional_string(letter)), text("agent", agent),
+        uint("requestedAt", now), text("analyzerVersion", r.analyzer_version),
+    ])
+    let raw = std.json.encode_pretty(data)
+    raw.push("\n")
+    atomic_write(dir, "$name.json", raw, false)?
+}
+
+priv fn copy_prompt(body: str) needs { std.sys.Process } fails { Problem } {
+    let command = std.sys.command("wl-copy")
+    command.stdout = .Null
+    command.stderr = .Null
+    let child = std.sys.spawn_stdin(command) catch {
+        std.sys.IoError { .. } => fail problem("Could not start wl-copy")
+    }
+    child.write_all(body) catch {
+        std.sys.IoError { .. } => {
+            child.abort()
+            fail problem("Could not send text to wl-copy")
+        }
+    }
+    child.close_stdin()
+    let status = child.close_exit() catch { std.sys.IoError { .. } => fail problem("wl-copy failed") }
+    if !(status is .Code { code: 0 }) { fail problem("wl-copy failed") }
+}
+
+priv fn launch_agent(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(args[0])
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => { return false } }
+    match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { .. } => true,
+        std.Result.Err { error: std.sys.IoDetachError { child: leftover, .. } } => { leftover.abort(); false },
+    }
+}
+
+priv fn handoff(cfg: Config, kind: str, opts: Map<str, str>, launch: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let path = join(cfg.cache, "current.json")
+    if opts.lookup("--report") is .Some(custom) {
+        path = canonical(custom) catch { Problem { .. } => fail problem("Cannot find that report file") }
+    }
+    let raw = read_text(path, REPORT_LIMIT) catch { Problem { .. } => fail problem("No report yet. Run theme-report audit --current first.") }
+    let r = std.json.decode<Report>(raw) catch { std.json.Bad { .. } => fail problem("The report file is not a supported report") }
+    if r.schema_version != 2 { fail problem("Unsupported report format") }
+    if !opts.contains("--report") {
+        let active = active_theme(cfg)
+        if !active.is_empty() && active != r.theme {
+            fail problem("The last report is for ${r.theme}, but the current theme is $active. Run theme-report audit --current first.")
+        }
+    }
+    // Refusals leave no snapshot. Prompt construction only consumes validated
+    // rule IDs, bounded source keys, measurements and analyzer-authored messages.
+    let ids = selected(r, kind, opts.lookup("--rule"))?
+    let ws = workspace(r, cfg)?
+    let now = wall_ms()
+    let date = std.time.format_date(std.time.utc(std.sys.Clock.wall()).date).replace("-", "")
+    let snapshot = save_handoff(cfg, r, kind, now)?
+    let body = build_prompt(r, kind, ids, ws, cfg, snapshot, date)
+    if !launch { return body }
+    if opts.contains("--copy") {
+        copy_prompt(body)?
+        return "copied\n"
+    }
+    let agent = default_agent(cfg)
+    if agent.is_empty() {
+        if !launch_agent(["omarchy-agent", "--pick"]) { fail problem("Could not start omarchy-agent") }
+        return "no-agent\n"
+    }
+    if kind == "review" { begin_review(cfg, r, agent, now / 1000)? }
+    let args: Vec<str> = [
+        "omarchy-launch-tui", "--app-id=org.omarchy.agent", "bash", "-c",
+        r#"cd -- "$1" && exec omarchy-agent --inline --prompt "$2""#,
+        "theme-report-agent", ws.workdir.clone(), body,
+    ]
+    if !launch_agent(args) { fail problem("Could not start omarchy-launch-tui") }
+    "launched\n"
+}

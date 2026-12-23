@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.0 — 2026-12-23
+
+- **Restore grading on Omarchy 4.6.** Theme Report now recognizes the new palette loader, its built-in defaults and terminal selection aliases. Missing required colors still appear in the report. A previously paused report is checked again on the next audit.
+- **Rewrite the analyzer in Blood.** The Linux x86_64 download includes a compiled executable. You do not need Blood, Rust or Cargo to run it. The source build uses Blood 0.0.19.
+- **Keep your existing panel and rules.** All 22 checks, the report format, command line and agent handoffs remain available. The built-in PNG, JPEG and static WebP decoder handles EXIF orientation. FFmpeg and ImageMagick remain optional for videos and images that require them.
+
+**Updating an Omarchy plugin install**
+
+```sh
+omarchy plugin update oldjobobo.theme-report
+bash ~/.config/omarchy/plugins/oldjobobo.theme-report/scripts/install.sh
+omarchy shell oldjobobo.theme-report refresh
+```
+
+If you installed from a release archive, unpack `theme-report-0.10.0-linux-x86_64.tar.gz` and run `bash scripts/install.sh` inside it.
+
+`--[ Codex :: gpt-6.3-astra ]--`  
+   `--- on behalf of:` @OldJobobo
+
 ## 0.9.2 — 2026-10-19
 
 - **Restore the badge on stable Omarchy.** Use standard Quickshell IPC and optionally register with newer shells' socket registry, rather than requiring their `ShellIpc` type. Fixes the widget failing to load on Omarchy 4.0.2. Regression tests cover both APIs, native IPC calls, registry lifecycle and monitor ownership.

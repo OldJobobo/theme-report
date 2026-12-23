@@ -1,0 +1,90 @@
+namespace report
+
+priv fn surface_model(surfaces: Vec<Color>) -> str {
+    if surfaces.len() > 1 { STRESS_MODEL } else { "opaque-resolved-surface" }
+}
+
+priv fn check_fill(mut f: Finding, sh: Shell, p: Palette, bg: Color, fg: Color) fails { NotFound } {
+    let selected = f.rule_id == "shell.selected-fill"
+    let state = if selected { "selected" } else { "focus" }
+    f.summary = "Shared $state fill provides a modeled cue"
+    let keys: Vec<str> = ["normal-color", "normal-fill-alpha", "$state-color", "$state-fill-alpha"]
+    for key in keys { f.sources.push(source("shell.toml", "controls", key)) }
+    if alpha(sh, "popups.background-alpha", 1.0)? < 1.0 {
+        f.evidence = reason("Shared controls sit on translucent popups over changing application content. The selected/focused fill cannot be compared against a fixed surface.")
+        f.remediation = "Inspect selection and focus over light and dark windows; increasing [popups] background-alpha makes the shared fill more predictable."
+    }
+    let surfaces = popup_surfaces(sh, p, bg)?
+    let fill = paint(sh, "controls.$state-color", fg, p)?
+    let a = alpha(sh, "controls.$state-fill-alpha", if selected { 0.18 } else { 0.08 })?
+    let normal = paint(sh, "controls.normal-color", fg, p)?
+    let na = alpha(sh, "controls.normal-fill-alpha", 0.04)?
+    let worst = Pair { surface: bg, ink: bg }
+    for surface in surfaces {
+        let active = over(fill, a, surface)
+        let ordinary = over(normal, na, surface)
+        let d = distance(active, ordinary)
+        if d < worst.ratio { worst = Pair { ratio: d, surface: ordinary, ink: active } }
+    }
+    modeled(mut f, 4)
+    metric(mut f, worst.ratio, 0.02, 0.0, obj([
+        num("oklabDistance", worst.ratio), num("required", 0.02),
+        text("normalColor", hex(worst.surface)), text("stateColor", hex(worst.ink)),
+        text("backgroundModel", surface_model(surfaces)), uint("backgroundSamples", surfaces.len()),
+        text("scope", "sampled shared fill visibility only; weak fill is a caution, not proof that redundant labels/icons/borders fail"),
+    ]))
+    if f.points_lost > 0.0 {
+        f.remediation = "Increase the difference between normal and selected/focused fills if a stronger color cue is needed. Labels, icons, and borders may supply additional cues."
+    }
+}
+
+priv fn known_geometry(sh: Shell) -> bool {
+    if sh.values.lookup("popups.border-width") is .Some(w) {
+        if (numeric(w) ?? 0.0) <= 0.0 { return false }
+    }
+    for key in sh.values.keys() {
+        if key.starts_with("popups.border-width-") { return false }
+    }
+    true
+}
+
+priv fn border_problem(sh: Shell, why: str) -> std.json.Value {
+    let token: std.json.Value = .Null
+    if sh.values.lookup("popups.border") is .Some(s) { token = .Str { value: s } }
+    obj([text("reason", why), field("borderToken", token)])
+}
+
+priv fn check_border(mut f: Finding, sh: Shell, p: Palette, bg: Color) fails { NotFound } {
+    f.summary = "Popup border separates from its surface"
+    f.remediation = "Check the reported popup border/background tokens and geometry in shell.toml."
+    if !known_geometry(sh) {
+        f.evidence = border_problem(sh, "Popup border width is zero or its geometry is not supported by this check.")
+        return
+    }
+    let surfaces = popup_surfaces(sh, p, bg) ?? []
+    if surfaces.is_empty() {
+        f.evidence = border_problem(sh, "Popup background color/alpha could not be resolved.")
+        return
+    }
+    f.evidence = border_problem(sh, "Popup border color/gradient or alpha could not be resolved; unsupported formats and cyclic references are not measured.")
+    let colors = border_colors(sh, p)?
+    let worst = Pair { surface: bg, ink: bg }
+    for surface in surfaces {
+        for c in colors {
+            let ink = over(c.color, c.alpha, surface)
+            let ratio = contrast(ink, surface)
+            if ratio < worst.ratio { worst = Pair { ratio, surface, ink } }
+        }
+    }
+    modeled(mut f, 5)
+    metric(mut f, worst.ratio, 3.0, 1.5, obj([
+        num("contrast", worst.ratio), num("required", 3.0), text("foreground", hex(worst.ink)),
+        text("effectiveBackground", hex(worst.surface)), text("backgroundModel", surface_model(surfaces)),
+        uint("backgroundSamples", surfaces.len()), uint("borderSamples", colors.len()),
+        text("scope", "sampled native border colors against modeled popup interiors; no live geometry/pixel certification"),
+    ]))
+    f.sources.push(source("shell.toml", "popups", "border"))
+    if f.points_lost > 0.0 {
+        f.remediation = "Adjust popup border colors/alpha or background opacity to reach 3:1 across the reference backgrounds."
+    }
+}

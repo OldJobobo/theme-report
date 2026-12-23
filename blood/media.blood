@@ -1,0 +1,117 @@
+namespace report
+
+priv fn record_sample(mut m: Media, mut entries: Vec<Entry>, role: str, move sample: Sampled,
+                      video: bool, disk: Option<DiskMedia>) {
+    let evidence = move sample.evidence
+    if !video {
+        let swatches: Vec<str> = []
+        for c in sample.colors { swatches.push(hex(c)) }
+        evidence.push(array("sampleColors", swatches))
+        if disk is .Some(file) {
+            evidence.push(text("sourceSha256", file.hash))
+            evidence.push(uint("sourceBytes", file.size))
+            evidence.push(text("snapshot", "disk-backed immutable copy"))
+        }
+    }
+    entries.push(field(role.clone(), obj(evidence)))
+    m.grids.push(Grid { name: role.clone(), colors: sample.colors })
+}
+
+priv fn decode_problem(mut m: Media, role: str, why: str) {
+    if why.starts_with("invalid-image:") || why.starts_with("invalid-video:") {
+        m.errors.push("$role: $why")
+    } else { m.unsupported.push("$role: $why") }
+}
+
+priv fn collect_media(s: Snapshot, cfg: Config, tool: str, mut stage: Stage) -> Media
+    needs { Native, std.sys.Fs, std.sys.Clock } {
+    let m = Media { ignored: s.ignored.clone() }
+    m.selected_missing = cfg.current && !s.files.contains("current.background")
+        && !s.disk.contains("current.background") && !s.unsupported.contains("current.background")
+    for role in sorted_keys(s.paths) {
+        if is_background(role) { m.roles.push(role.clone()) }
+    }
+    for name in sorted_keys(s.unsupported) {
+        let why = s.unsupported.get(name) ?? ""
+        m.unsupported.push("$name: $why")
+    }
+    let seen: Set<str> = Set.new()
+    let thumbs: Vec<Entry> = []
+    let videos: Vec<Entry> = []
+    let available = find_tool(cfg.search, tool).is_some()
+    let start = now_ms()
+    for name in sorted_keys(s.files) {
+        if cancelled() { return m }
+        if !is_background(name) { continue }
+        let .Some(data) = s.files.get_view(name) else { continue }
+        if !seen.insert(digest(data.view_of())) { continue }
+        if now_ms() - start >= 26000 {
+            m.unsupported.push("$name: total decoding deadline")
+            continue
+        }
+        let sampled = sample_bytes(data.view_of(), tool, available, mut stage) catch {
+            Problem { message } => {
+                decode_problem(mut m, name, message)
+                continue
+            }
+        }
+        record_sample(mut m, mut thumbs, name, move sampled, false, .None)
+    }
+    let files = sorted_keys(s.disk)
+    for pass in 0..2u64 {
+        for name in files {
+            if cancelled() { return m }
+            let .Some(file) = s.disk.lookup(name) else { continue }
+            let video = file.format != "image"
+            if video != (pass == 1) || !seen.insert(file.hash.clone()) { continue }
+            if now_ms() - start >= 26000 {
+                m.unsupported.push("$name: total decoding deadline")
+                continue
+            }
+            let sampled = try {
+                if video { sample_video(file)? } else { sample_image(file.path, file.size, tool, available, mut stage)? }
+            } catch {
+                Problem { message } => {
+                    decode_problem(mut m, name, message)
+                    continue
+                }
+            }
+            if video { record_sample(mut m, mut videos, name, move sampled, true, .None) }
+            else { record_sample(mut m, mut thumbs, name, move sampled, false, .Some(file)) }
+        }
+    }
+    m.thumbnails = obj(thumbs)
+    m.videos = obj(videos)
+    m
+}
+
+priv fn installed_version() -> Option<str> needs { Native, std.sys.Clock } {
+    let packages: Vec<str> = ["omarchy-dev", "omarchy"]
+    for pkg in packages {
+        let version = run_text(["/usr/bin/pacman", "-Q", pkg.clone()]) ?? ""
+        let words = version.split_whitespace()
+        if words.len() >= 2 { return .Some(words[1].clone()) }
+    }
+    .None
+}
+
+priv fn analyze(s: Snapshot, cfg: Config, tool: str, mut stage: Stage) -> Report
+    needs { Native, std.sys.Fs, std.sys.Clock } {
+    let r = Report {
+        theme: s.theme.clone(), theme_path: cfg.theme.clone(), input_fingerprint: s.fingerprint.clone(),
+        audit_timestamp: wall_ms() / 1000,
+    }
+    let contract = Contract {}
+    if cfg.current {
+        contract = evaluate(s.texts)
+        r.runtime_contract = .Some(contract_json(contract))
+        r.target = "current"
+        r.omarchy_version = installed_version()
+    }
+    for role in sorted_keys(s.paths) { r.watched_paths.push(s.paths.get(role) ?? "") }
+    r.watched_paths.push(cfg.theme.clone())
+    r.watched_paths.push(join(cfg.theme, "backgrounds"))
+    let media = if contract.palette { collect_media(s, cfg, tool, mut stage) } else { Media {} }
+    measure(mut r, s.texts, contract, media)
+    r
+}

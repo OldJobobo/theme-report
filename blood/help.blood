@@ -1,0 +1,110 @@
+namespace report
+
+// Stable command reference shared with the Quickshell plugin.
+priv fn usage(command: str) -> str {
+    if command == "audit" { return r#"Usage: theme-report audit [OPTIONS] <--current|PATH>
+
+Arguments:
+  [PATH]
+
+Options:
+      --current
+      --profile <PROFILE>            [possible values: quattro-shell-2026-v1]
+      --format <FORMAT>              [default: text] [possible values: text, json]
+      --force
+      --cache-dir <CACHE_DIR>        Override report cache (never the active theme)
+      --omarchy-root <OMARCHY_ROOT>  Omarchy runtime root (defaults to OMARCHY_PATH, then /usr/share/omarchy)
+  -h, --help                         Print help
+"# }
+    if command == "state" { return r#"Print what the panel shows between audits, as JSON: the published report, the active theme name, the default agent and the saved review. Reads only; never audits
+
+Usage: theme-report state [OPTIONS]
+
+Options:
+      --theme <THEME>          Whose saved review to read (defaults to the published report's theme)
+      --cache-dir <CACHE_DIR>  Report cache (defaults to $XDG_CACHE_HOME/theme-report)
+  -h, --help                   Print help
+"# }
+    if command == "agent" { return r#"Hand the latest report to your Omarchy default agent
+
+Usage: theme-report agent [OPTIONS] <KIND>
+
+Arguments:
+  <KIND>  fix: problems and cautions · measure: checks that could not be measured · explain: no edits · review: a thorough read-only review, saved as Markdown [possible values: fix, measure, explain, review]
+
+Options:
+      --rule <RULE>                  Limit the prompt to one check
+      --report <REPORT>              Use this report JSON instead of the latest current-theme report
+      --cache-dir <CACHE_DIR>        Report cache (defaults to $XDG_CACHE_HOME/theme-report)
+      --omarchy-root <OMARCHY_ROOT>  Omarchy runtime root (defaults to OMARCHY_PATH, then /usr/share/omarchy)
+      --window                       Open the agent in a new terminal window (default)
+      --copy                         Copy the prompt to the clipboard instead of launching
+  -h, --help                         Print help
+"# }
+    if command == "prompt" { return r#"Print a prompt for your agent, built from the latest current-theme report
+
+Usage: theme-report prompt [OPTIONS] <KIND>
+
+Arguments:
+  <KIND>  fix: problems and cautions · measure: checks that could not be measured · explain: no edits · review: a thorough read-only review, saved as Markdown [possible values: fix, measure, explain, review]
+
+Options:
+      --rule <RULE>                  Limit the prompt to one check
+      --report <REPORT>              Use this report JSON instead of the latest current-theme report
+      --cache-dir <CACHE_DIR>        Report cache (defaults to $XDG_CACHE_HOME/theme-report)
+      --omarchy-root <OMARCHY_ROOT>  Omarchy runtime root (defaults to OMARCHY_PATH, then /usr/share/omarchy)
+  -h, --help                         Print help
+"# }
+    if command == "rules" { return r#"Usage: theme-report rules
+
+Options:
+  -h, --help  Print help
+"# }
+    if command == "version" { return r#"Usage: theme-report version
+
+Options:
+  -h, --help  Print help
+"# }
+    if command == "runtime" { return r#"Show which Omarchy runtime behaviors this analyzer can verify
+
+Usage: theme-report runtime [OPTIONS]
+
+Options:
+      --omarchy-root <OMARCHY_ROOT>  Omarchy runtime root (defaults to OMARCHY_PATH, then /usr/share/omarchy)
+  -h, --help                         Print help
+"# }
+    if command == "explain" { return r#"Usage: theme-report explain <RULE_ID>
+
+Arguments:
+  <RULE_ID>  [possible values: validity.palette, validity.roles, validity.shell, validity.backgrounds, readability.foundation, readability.selection, readability.bar, readability.popups, readability.notifications, readability.menu.selected, readability.launcher.selected, readability.polkit, readability.lock, readability.tooltip, semantic.accent, semantic.error-indicator, semantic.selection, shell.selected-fill, shell.focus-fill, shell.popup-border, wallpaper.lock-model, wallpaper.launcher-model, advisory.lua-syntax, advisory.user-shell]
+
+Options:
+  -h, --help  Print help
+"# }
+    if command == "decode-image" { return r#"Usage: theme-report decode-image <PATH>
+
+Arguments:
+  <PATH>
+
+Options:
+  -h, --help  Print help
+"# }
+    r#"Read-only Quattro theme health reports
+
+Usage: theme-report <COMMAND>
+
+Commands:
+  audit
+  explain
+  rules
+  version
+  runtime  Show which Omarchy runtime behaviors this analyzer can verify
+  prompt   Print a prompt for your agent, built from the latest current-theme report
+  agent    Hand the latest report to your Omarchy default agent
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+"#
+}

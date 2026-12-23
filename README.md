@@ -54,7 +54,9 @@ omarchy plugin add https://github.com/OldJobobo/theme-report.git --enable
 bash ~/.config/omarchy/plugins/oldjobobo.theme-report/scripts/install.sh
 ```
 
-The first adds the badge to your bar. The second installs `theme-report`, the program that does the measuring. It downloads the prebuilt binary for this version from the [releases page](https://github.com/OldJobobo/theme-report/releases), checks its SHA-256 against a digest pinned in the plugin's reviewed installer source (not a downloaded checksum), and puts it in `~/.local/bin`. If the `gh` CLI is installed and logged in, it also verifies the exact source commit, release tag and release workflow with GitHub. Nothing needs root.
+The first command adds the badge to your bar. The second installs `theme-report`, the program that does the measuring. **On x86_64 Linux the analyzer comes precompiled. You need no Blood, Rust, Cargo or root access.**
+
+The installer downloads the matching binary from the [releases page](https://github.com/OldJobobo/theme-report/releases), checks the SHA-256 pinned in the plugin's installer, and puts it in `~/.local/bin`. If the `gh` CLI is installed and logged in, it also verifies the exact source commit, release tag and release workflow with GitHub.
 
 You can add options to the second command:
 
@@ -62,7 +64,7 @@ You can add options to the second command:
 | --- | --- |
 | `--with-hook` | Re-check your theme in the background after every theme switch |
 | `--with-skill` | Install the `theme-report` skill for your coding agents |
-| `--build` | Build from source with Rust 1.88+ instead of downloading (needed on non-x86_64 machines) |
+| `--build` | Compile the analyzer from a source checkout with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) |
 | `--dry-run` | Show what would be installed without changing anything |
 
 **Updating.** Run `omarchy plugin update oldjobobo.theme-report`, then run the install command again so the analyzer matches the new widget.
@@ -115,7 +117,7 @@ Theme Report copies a few pieces of Omarchy's behavior: how `colors.toml` loads,
 
 ## Requirements
 
-Omarchy 4 with its Quickshell bar. The prebuilt binary is for x86_64; other architectures can build from source but are untested. Theme Report has been checked against Omarchy builds up to `4.0.0.r7017`; see `docs/supported-runtime.md`.
+Theme Report uses Omarchy 4 with its Quickshell bar. The prebuilt analyzer targets x86_64 Linux. Other architectures are untested. The analyzer recognizes the palette changes in Omarchy `4.6.0.r9538`. See [supported runtimes](docs/supported-runtime.md) for the checks it runs against your installation.
 
 ## More
 

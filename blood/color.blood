@@ -1,0 +1,80 @@
+namespace report
+
+// Keep encoded channels and fractional composites until the measurement step.
+@derive(Copy)
+priv struct Color { r: f64, g: f64, b: f64 }
+
+@derive(Copy)
+priv struct Lab { l: f64, a: f64, b: f64 }
+
+priv fn linear(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn color(s: str) -> Option<Color> {
+    if s.len() != 7 || !s.starts_with("#") { return .None }
+    let bits: u64 = 0
+    for i in 1..7u64 {
+        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        bits = (bits << 4) | n.to_u64()
+    }
+    .Some(rgb((bits >> 16).to_u8(), ((bits >> 8) & 255).to_u8(), (bits & 255).to_u8()))
+}
+
+priv fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r: r.to_f64() / 255.0, g: g.to_f64() / 255.0, b: b.to_f64() / 255.0 }
+}
+
+priv fn gray(channel: f64) -> Color { Color { r: channel, g: channel, b: channel } }
+
+priv fn over(fg: Color, alpha: f64, bg: Color) -> Color {
+    Color {
+        r: fg.r * alpha + bg.r * (1.0 - alpha),
+        g: fg.g * alpha + bg.g * (1.0 - alpha),
+        b: fg.b * alpha + bg.b * (1.0 - alpha),
+    }
+}
+
+priv fn hex(c: Color) -> str {
+    let s = "#"
+    std.text.push_hex_u64(mut s, (c.r * 255.0).round().min(255.0).to_u64(), 2)
+    std.text.push_hex_u64(mut s, (c.g * 255.0).round().min(255.0).to_u64(), 2)
+    std.text.push_hex_u64(mut s, (c.b * 255.0).round().min(255.0).to_u64(), 2)
+    s
+}
+
+priv fn linear_rgb(c: Color) -> Color {
+    Color { r: linear(c.r), g: linear(c.g), b: linear(c.b) }
+}
+
+priv fn luminance(encoded: Color) -> f64 {
+    let c = linear_rgb(encoded)
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn contrast(x: Color, y: Color) -> f64 {
+    let a = luminance(x)
+    let b = luminance(y)
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+priv fn lab(encoded: Color) -> Lab {
+    let c = linear_rgb(encoded)
+    let l = (0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b).cbrt()
+    let m = (0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b).cbrt()
+    let s = (0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b).cbrt()
+    Lab {
+        l: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    }
+}
+
+priv fn distance(x: Color, y: Color) -> f64 {
+    let a = lab(x)
+    let b = lab(y)
+    let dl = a.l - b.l
+    let da = a.a - b.a
+    let db = a.b - b.b
+    (dl * dl + da * da + db * db).sqrt()
+}

@@ -1,0 +1,222 @@
+namespace report
+
+// Linux/glibc ABI. The analyzer owns process supervision and buffer bounds.
+// No helper library, shell expansion or inherited stdin for a decoder.
+@repr(C) @derive(Copy)
+priv struct Pipe { input: i32 = -1, output: i32 = -1 }
+@repr(C) @derive(Copy)
+priv struct Watch { fd: i32, events: i16 = 1, ready: i16 = 0 }
+@repr(C) @derive(Copy)
+priv struct Watches { out: Watch, diag: Watch, child: Watch }
+@repr(C) @derive(Copy)
+priv struct WaitStatus { value: i32 = 0 }
+@repr(C) @derive(Copy)
+priv struct Limit { soft: u64, hard: u64 }
+@repr(C)
+priv struct Signals { words: [u64; 16] = [0u64; 16] }
+
+priv extern service Native {
+    fn pipe(mut p: Pipe, flags: i32) -> i32 = "pipe2"
+    fn close(fd: i32) -> i32 = "close"
+    fn fork() -> i32 = "fork"
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn dup(from_fd: i32, to_fd: i32) -> i32 = "dup2"
+    fn exec(file: std.ffi.CStr, @ptr argv: [u64]) -> i32 = "execvp"
+    fn exit(code: i32) = "_exit"
+    fn parent() -> i32 = "getppid"
+    fn prctl(option: i32, value: u64, a: u64, b: u64, c: u64) -> i32 = "prctl"
+    fn group(pid: i32, group: i32) -> i32 = "setpgid"
+    fn pidfd(pid: i32, flags: i32) -> i32 = "pidfd_open"
+    fn poll(mut watches: Watches, n: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn wait(pid: i32, mut status: WaitStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn mask(how: i32, set: Signals, mut previous: Signals) -> i32 = "sigprocmask"
+    fn pending(mut result: Signals) -> i32 = "sigpending"
+    fn signal(number: i32, handler: u64) -> u64 = "signal"
+    fn limit(resource: i32, value: Limit) -> i32 = "setrlimit"
+}
+
+priv struct Problem { message: str }
+priv fn problem(move message: str) -> Problem { Problem { message } }
+
+priv fn process_alive(pid: i32) -> bool needs { Native } {
+    if pid <= 0 { return false }
+    let _ = Native.kill(pid, 0) catch { std.os.Errno { code } => { return code != std.os.ESRCH } }
+    true
+}
+
+priv fn limits(bytes: u64, seconds: u64) -> bool needs { Native } {
+    Native.limit(9, Limit { soft: bytes, hard: bytes }) == 0
+        && Native.limit(0, Limit { soft: seconds, hard: seconds }) == 0
+}
+
+// During an audit, keep HUP, INT and TERM pending until all defers have
+// finished. Restoring the mask then delivers the original signal.
+priv const CANCEL_SIGNALS: u64 = 0x4003
+
+priv fn block_cancel() -> Signals needs { Native } fails { Problem } {
+    let mask = Signals {}
+    mask.words[0] = CANCEL_SIGNALS
+    let previous = Signals {}
+    if Native.mask(0, mask, mut previous) != 0 { fail problem("Cannot protect audit cleanup") }
+    previous
+}
+
+priv fn restore_signals(mask: Signals) needs { Native } {
+    let previous = Signals {}
+    let _ = Native.mask(2, mask, mut previous)
+}
+
+priv fn cancelled() -> bool needs { Native } {
+    let pending = Signals {}
+    Native.pending(mut pending) == 0 && (pending.words[0] & CANCEL_SIGNALS) != 0
+}
+
+priv fn check_cancel() needs { Native } fails { Problem } {
+    if cancelled() { fail problem("Audit cancelled") }
+}
+
+priv fn open_pipe() -> Pipe needs { Native } fails { Problem } {
+    let p = Pipe {}
+    if Native.pipe(mut p, std.os.O_CLOEXEC) != 0 { fail problem("media decoder unavailable") }
+    p
+}
+
+priv fn close_fd(fd: i32) needs { Native } {
+    if fd >= 0 { let _ = Native.close(fd) }
+}
+
+priv fn child_entry(parent: i32, out: Pipe, diag: Pipe, file: std.ffi.CStr, argv: [u64]) needs { Native } {
+    // PR_SET_PDEATHSIG closes the gap left by an uncatchable parent kill.
+    if Native.prctl(1, 9, 0, 0, 0) != 0 || Native.parent() != parent {
+        Native.exit(126)
+        return
+    }
+    restore_signals(Signals {})
+    let _ = Native.signal(13, 0)
+    let null_fd = Native.open(c"/dev/null", 0)
+    if Native.group(0, 0) < 0 || null_fd < 0 || Native.dup(null_fd, 0) < 0
+        || Native.dup(out.output, 1) < 0 || Native.dup(diag.output, 2) < 0
+        || !limits(2147483648, 8) {
+        Native.exit(126)
+        return
+    }
+    if null_fd > 2 { close_fd(null_fd) }
+    // All four original pipe descriptors are close-on-exec.
+    let _ = Native.exec(file, argv)
+    Native.exit(127)
+}
+
+priv fn start_process(args: Vec<str>, out: Pipe, diag: Pipe) -> i32 needs { Native } fails { Problem } {
+    if args.is_empty() || args.len() > 128 || args[0].is_empty() { fail problem("Invalid child arguments") }
+    check_cancel()?
+    provide { std.mem.Arena } {
+        let argv: Vec<u64> = []
+        let file = std.ffi.CStr.from_str(args[0]) catch { std.Malformed { .. } => fail problem("Invalid program name") }
+        for arg in args {
+            let s = std.ffi.CStr.from_str(arg) catch { std.Malformed { .. } => fail problem("Invalid command argument") }
+            argv.push(s.as_ptr())
+        }
+        argv.push(0)
+        let parent = std.os.current_pid().to_i32()
+        let pid = Native.fork()
+        if pid == 0 { child_entry(parent, out, diag, file, argv) }
+        if pid <= 0 { fail problem("media decoder unavailable") }
+        let _ = Native.group(pid, pid)
+        pid
+    }
+}
+
+priv fn terminate_child(pid: i32) needs { Native } {
+    let _ = Native.kill(0 - pid, 9) ?? -1
+    let _ = Native.kill(pid, 9) ?? -1
+    let status = WaitStatus {}
+    loop {
+        let _ = Native.wait(pid, mut status, 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                break
+            }
+        }
+        break
+    }
+}
+
+priv fn drain(mut watch: Watch, mut bytes: Vec<u8>, limit: u64) needs { Native } fails { Problem } {
+    if watch.fd < 0 || watch.ready == 0 { return }
+    let buf = [0u8; 8192]
+    let count = Native.read(watch.fd, mut buf) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return }
+            fail problem("media decoder read failed")
+        }
+    }
+    if count == 0 { watch.fd = -1; return }
+    if bytes.len() + count.to_u64() > limit { fail problem("media decoder output limit") }
+    bytes.push_bytes(buf[0..count.to_u64()])
+}
+
+priv fn collect_process(pid: i32, out: i32, diag: i32, ms: u32, limit: u64)
+    -> Vec<u8> needs { Native, std.sys.Clock } fails { Problem } {
+    let pid_fd = Native.pidfd(pid, 0)
+    defer close_fd(pid_fd)
+    let watches = Watches { out: Watch { fd: out }, diag: Watch { fd: diag }, child: Watch { fd: pid_fd } }
+    let result: Vec<u8> = []
+    let error: Vec<u8> = []
+    let status = WaitStatus {}
+    let reaped = false
+    defer { if !reaped { terminate_child(pid) } }
+    let deadline = now_ms() + ms.to_u64()
+    loop {
+        check_cancel()?
+        let now = now_ms()
+        if now >= deadline { fail problem("media decoding deadline exceeded") }
+        let delay = if deadline - now > 20 { 20i32 } else { (deadline - now).to_i32() }
+        if watches.out.fd < 0 && watches.diag.fd < 0 {
+            let done = Native.wait(pid, mut status, 1) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    if code == std.os.ECHILD { reaped = true }
+                    fail problem("media decoder wait failed")
+                }
+            }
+            if done == pid { reaped = true; break }
+            if watches.child.fd < 0 { delay = 1 }
+        }
+        let _ = Native.poll(mut watches, 3, delay) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail problem("media decoder poll failed")
+            }
+        }
+        if watches.child.ready != 0 { watches.child.fd = -1 }
+        drain(mut watches.out, mut result, limit)?
+        drain(mut watches.diag, mut error, 16384)?
+    }
+    if status.value == 0 { return result }
+    if status.value == 32512 { fail problem("media decoder unavailable") }
+    let msg = std.text.from_utf8_lossy(error)
+    if msg.contains("Invalid data found when processing input") || msg.contains("moov atom not found") {
+        fail problem("invalid-video: malformed container or sampled frame")
+    }
+    fail problem("media decoding unavailable, resource limited, or failed")
+}
+
+priv fn run(args: Vec<str>, ms: u32, limit: u64) -> Vec<u8> needs { Native, std.sys.Clock } fails { Problem } {
+    let out = open_pipe()?
+    defer close_fd(out.input)
+    let diag = open_pipe() catch { Problem { message } => { close_fd(out.output); fail problem(message) } }
+    defer close_fd(diag.input)
+    let pid = start_process(args, out, diag) catch {
+        Problem { message } => { close_fd(out.output); close_fd(diag.output); fail problem(message) }
+    }
+    close_fd(out.output)
+    close_fd(diag.output)
+    collect_process(pid, out.input, diag.input, ms, limit)?
+}
+
+priv fn run_text(args: Vec<str>) -> str needs { Native, std.sys.Clock } fails { Problem } {
+    let raw = run(args, 2000, 16384)?
+    std.text.from_utf8_lossy(raw)
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "report"
+    version: "0.10.0"
+    entry: "report.main"
+    toolchain: "0.0.19"
+    deps: [Dep { name: "toml", source: .Blood }, Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["pipe2", "close", "fork", "open", "dup2", "execvp", "_exit", "getppid",
+                  "prctl", "setpgid", "pidfd_open", "poll", "read", "waitpid", "kill",
+                  "sigprocmask", "sigpending", "signal", "setrlimit"]
+    }
+}

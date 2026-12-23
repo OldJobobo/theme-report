@@ -1,0 +1,104 @@
+namespace report
+
+priv struct Workspace {
+    name: str,
+    source: str,
+    edit: str,
+    workdir: str,
+    repo: str,
+    stock: bool,
+}
+
+priv fn user_themes(cfg: Config) -> str { join(cfg.home, ".config/omarchy/themes") }
+
+priv fn git_root(dir: str, themes: str) -> str needs { std.sys.Fs } {
+    let boundary = canonical(themes) ?? themes.clone()
+    let here = dir.clone()
+    while !here.is_empty() {
+        if beneath(boundary, here) { break }
+        if info(join(here, ".git")).is_some() { return here }
+        let parent = std.path.parent(here) ?? ""
+        if parent == here { break }
+        here = parent
+    }
+    ""
+}
+
+priv fn workspace(r: Report, cfg: Config) -> Workspace needs { std.sys.Fs } fails { Problem } {
+    let name = r.theme.clone()
+    if !safe_name(name, 64) {
+        fail problem("The theme name has characters this tool does not put into a prompt. Copy the report instead.")
+    }
+    let themes = user_themes(cfg)
+    let stock_dir = join(cfg.omarchy, "themes")
+    let path = r.theme_path.clone()
+    let stock = false
+    if r.target == "current" {
+        path = join(themes, name)
+        if !directory(path) {
+            path = join(stock_dir, name)
+            stock = true
+        }
+    }
+    let src = canonical(path) catch { Problem { .. } => fail problem("Theme source not found for $name") }
+    let stock_root = canonical(stock_dir) ?? ""
+    if !stock_root.is_empty() && beneath(src, stock_root) { stock = true }
+    if has_control(src) { fail problem("Invalid theme source path") }
+    let repo = if stock { "" } else { git_root(src, themes) }
+    let edit = if repo.is_empty() { join(themes, "$name-tuned") } else { src.clone() }
+    let workdir = if repo.is_empty() { themes.clone() } else { src.clone() }
+    Workspace { name, source: src, edit, workdir, repo, stock }
+}
+
+priv fn tilde(path: str, cfg: Config) -> str {
+    if path == cfg.home { return "~/" }
+    if path.starts_with("${cfg.home}/") { return "~${path[cfg.home.len()..path.len()]}" }
+    path.clone()
+}
+
+priv fn work_sentence(ws: Workspace, cfg: Config, date: str) -> str {
+    if !ws.repo.is_empty() {
+        return "in place. The source is in the git repository ${tilde(ws.repo, cfg)}. Before editing, create and switch to a new branch named theme-report/fix-$date. Commit your changes on that branch; do not push, merge or rebase."
+    }
+    let why = if ws.stock { "This is a stock Omarchy theme, which must not be edited." }
+        else { "The source is not in a git repository, so keep the original untouched." }
+    "a copy. $why Copy the whole folder to ${tilde(ws.edit, cfg)} and edit only the copy. If that folder already exists, stop and ask me."
+}
+
+priv fn design_skills(cfg: Config) -> Vec<str> needs { std.sys.Fs } {
+    let path = join(cfg.config_home, "theme-report/agent.toml")
+    let raw = read_text(path, 65536) ?? ""
+    let settings = toml.parse(raw) catch { toml.Error { .. } => { return [] } }
+    let list = settings.get_array("design_skill") ?? []
+    let result: Vec<str> = []
+    for item in list {
+        let .Some(name) = item.get_str("name") else { return [] }
+        let .Some(src) = item.get_str("path") else { return [] }
+        if !safe_name(name, 64) { continue }
+        let file = if src.starts_with("~/") { join(cfg.home, src[2..src.len()].clone()) } else { src.clone() }
+        if !file.starts_with("/") || file.len() > 512 || has_control(file) || !regular(file) { continue }
+        result.push("$name (${tilde(file, cfg)})")
+    }
+    result
+}
+
+priv fn skill_notes(mut out: str, cfg: Config, kind: str) needs { std.sys.Fs } {
+    let skill = join(cfg.data_home, "theme-report/skills/theme-report/SKILL.md")
+    if regular(skill) {
+        if kind == "review" {
+            out.push("Use the theme-report skill for what each check means and how to read the report. If your harness has no skill mechanism, read it directly:\n  ${tilde(skill, cfg)}\n")
+        } else {
+            out.push("Use the theme-report skill: it explains each check, its evidence and safe edits. If your harness has no skill mechanism, read the skill file directly and follow it instead:\n  ${tilde(skill, cfg)}\n")
+        }
+    }
+    if kind == "measure" { return }
+    let skills = design_skills(cfg)
+    if skills.is_empty() { return }
+    let noun = if skills.len() == 1 { "skill" } else { "skills" }
+    let list = std.text.join(skills, ", ")
+    if kind == "review" {
+        out.push("Use my design $noun for how to review and for every design judgment: $list\n")
+    } else {
+        out.push("For design decisions beyond reaching these targets, also use my design $noun: $list\n")
+    }
+}

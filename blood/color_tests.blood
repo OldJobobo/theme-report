@@ -1,0 +1,48 @@
+namespace report
+
+test "calculate contrast before rounding a composite to hex" {
+    let half = over(gray(1.0), 0.5, gray(0.0))
+    assert hex(half) == "#808080"
+    assert (contrast(gray(1.0), half) - 3.976653024912438).abs() < 1e-9
+    assert hex(color("#Aa0f01").get()?) == "#aa0f01"
+    assert (contrast(gray(0.0), gray(1.0)) - 21.0).abs() < 1e-12
+    assert distance(gray(0.5), gray(0.5)) == 0.0
+    let red = lab(color("#ff0000").get()?)
+    assert (red.l - 0.6279553606145516).abs() < 1e-9
+    assert (red.a - 0.22486306106597398).abs() < 1e-9
+    assert (red.b - 0.1258462985307351).abs() < 1e-9
+}
+
+test "palette aliases and Quattro file order" {
+    let p = palette(.Some("color0='#010203'\ncolor7='#eeeeee'\ncolor1='#ff0000'\nred='#dd1122'\n"))
+    assert hex(p.colors.get("urgent")?) == "#dd1122"
+    assert hex(p.colors.get("selection_background")?) == "#010203"
+    assert hex(p.colors.get("selection_foreground")?) == "#eeeeee"
+    assert !palette(.Some("invalid = ")).parsed
+}
+
+test "line parsing ignores bad syntax and detects alias loops" {
+    let sh = parse_shell("[bar]\ntext = 'bar.color'\ncolor = \"bar.text\" # cycle\nwhat\nbackground-alpha=1.1")
+    assert sh.ignored[0] == "line 4"
+    assert sh.invalid[0] == "bar.background-alpha"
+    assert (resolve_token(sh, "bar.text") ?? "loop") == "loop"
+}
+
+test "border stop formats, rounded alpha, premultiplied interpolation" {
+    let stops: Vec<str> = ["rgba(D83A66ee)", "#d83a66ee", "0xeed83a66"]
+    for tok in stops {
+        let s = parse_stop(tok, 0.82, Palette {})?
+        assert hex(s.color) == "#d83a66"
+        assert s.alpha == 195.0 / 255.0
+    }
+    let forms: Vec<str> = ["#abc", "rgb(aabbcc)", "rgb(170,187,204)"]
+    for t in forms { assert hex(raw_stop(t)?.color) == "#aabbcc" }
+    let r = raw_stop("rgba(ff0000ff)")?
+    let b = raw_stop("rgba(0000ff00)")?
+    let mid = mix(r, b, 0.5)
+    assert hex(mid.color) == "#ff0000"
+    assert hex(over(mid.color, mid.alpha, gray(0.0))) == "#800000"
+    assert parse_stop("rgba(255,0,128,0.5)", 0.82, Palette {})?.alpha == 105.0 / 255.0
+    let sh = parse_shell("[popups]\nborder='rgba(ff0000ff) rgba(0000ff00) 65deg'")
+    assert border_colors(sh, Palette {})?.len() == 17
+}

@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/report
+
+/bin/
+/__pycache__/
+/tools/__pycache__/
+
+# Local comparison runs may include unpublished theme inventories.
+/benchmarks/
